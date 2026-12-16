@@ -61,7 +61,7 @@ async fn check_library_query(c: &JellyfinClient, collection: CollectionType, ite
         .collect();
     assert!(!libs.is_empty(), "no {collection:?} library on this server");
     for lib in libs {
-        let items = c.items(&lib.id, Some(item_type)).await.unwrap();
+        let items = c.items(&lib.id, Some(item_type), false).await.unwrap();
         let ids: HashSet<_> = items.iter().map(|i| i.id.clone()).collect();
         assert_eq!(
             ids.len(),

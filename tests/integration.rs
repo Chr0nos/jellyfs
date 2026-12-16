@@ -254,7 +254,7 @@ async fn pagination_follows_total() {
             .await;
     }
     let items = c
-        .items("lib", Some(jellyfs::jellyfin::model::ItemKind::Movie))
+        .items("lib", Some(jellyfs::jellyfin::model::ItemKind::Movie), true)
         .await
         .unwrap();
     let ids: Vec<_> = items.iter().map(|i| i.id.as_str()).collect();
@@ -275,7 +275,7 @@ async fn no_recursive_without_types() {
         .expect(1)
         .mount(&server)
         .await;
-    assert!(c.items("folder", None).await.unwrap().is_empty());
+    assert!(c.items("folder", None, true).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -324,7 +324,7 @@ async fn no_retry_on_404() {
         .expect(1)
         .mount(&server)
         .await;
-    let err = c.items("gone", None).await.unwrap_err();
+    let err = c.items("gone", None, true).await.unwrap_err();
     assert_eq!(err.errno(), libc::ENOENT, "{err}");
 }
 
@@ -459,6 +459,7 @@ async fn movie_folder_probes_missing_sizes() {
         .await;
     let dir = DirKind::Movie {
         item: Arc::new(item),
+        sources_loaded: true,
     };
     let entries = load_children(&c, &dir, &[]).await.unwrap();
     let got: Vec<_> = entries
@@ -698,4 +699,53 @@ async fn mismatched_content_range_is_rejected() {
         .await
         .unwrap_err();
     assert_eq!(err.errno(), libc::EIO, "{err}");
+}
+
+#[tokio::test]
+async fn movie_library_lists_light_then_fetches_sources() {
+    use jellyfs::tree::{DirKind, EntryKind, LibraryKind, load_children};
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    let light = serde_json::json!({
+        "Id": "m1", "Name": "Dune", "Type": "Movie", "ProductionYear": 2021,
+        "LocationType": "FileSystem", "MediaType": "Video"
+    });
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("parentId", "lib"))
+        .and(query_param("fields", "Path,DateCreated,SortName"))
+        .and(query_param("includeItemTypes", "Movie"))
+        .respond_with(page(&[light], 0, 10, 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("ids", "m1"))
+        .and(query_param("fields", "MediaSources,Path,DateCreated,SortName"))
+        .respond_with(page(&[movie(1)], 0, 10, 1).set_body_json(serde_json::json!({
+            "Items": [{
+                "Id": "m1", "Name": "Dune", "Type": "Movie", "ProductionYear": 2021,
+                "LocationType": "FileSystem", "MediaType": "Video",
+                "MediaSources": [{"Id": "s1", "Protocol": "File", "Path": "/m/dune.mkv", "Size": 42}]
+            }],
+            "TotalRecordCount": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let lib = DirKind::Library {
+        id: "lib".into(),
+        kind: LibraryKind::Movies,
+    };
+    let movies = load_children(&c, &lib, &[]).await.unwrap();
+    assert_eq!(movies.len(), 1);
+    assert_eq!(movies[0].name, "Dune (2021)");
+    let EntryKind::Dir(dir) = &movies[0].kind else {
+        panic!("not a dir")
+    };
+    let files = load_children(&c, dir, &[]).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "Dune (2021).mkv");
+    assert_eq!(files[0].size(), 42);
 }

@@ -35,6 +35,9 @@ pub const PAGE_SIZE: u32 = 500;
 pub const PAGE_CONCURRENCY: usize = 4;
 /// `fields=` requested on every item listing.
 pub const ITEM_FIELDS: &str = "MediaSources,Path,DateCreated,SortName";
+/// `fields=` for listings that do not need the files: much cheaper on the
+/// server, which builds full media-source info (every stream) per item.
+pub const ITEM_FIELDS_LIGHT: &str = "Path,DateCreated,SortName";
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -462,17 +465,25 @@ impl JellyfinClient {
         &self,
         parent_id: &str,
         include_item_types: Option<ItemKind>,
+        with_sources: bool,
     ) -> Result<Vec<BaseItem>, ApiError> {
         let user_id = self.require_user_id().await?;
+        let fields = if with_sources {
+            ITEM_FIELDS
+        } else {
+            ITEM_FIELDS_LIGHT
+        };
         let first = self
-            .items_page(&user_id, parent_id, include_item_types, 0)
+            .items_page(&user_id, parent_id, include_item_types, fields, 0)
             .await?;
         let total = first.total_record_count;
         let mut out = first.items;
         if !out.is_empty() && (out.len() as u64) < total {
             let starts = (out.len() as u64..total).step_by(self.page_size as usize);
             let pages: Vec<QueryResult<BaseItem>> = futures::stream::iter(starts)
-                .map(|start| self.items_page(&user_id, parent_id, include_item_types, start))
+                .map(|start| {
+                    self.items_page(&user_id, parent_id, include_item_types, fields, start)
+                })
                 .buffered(PAGE_CONCURRENCY)
                 .try_collect()
                 .await?;
@@ -484,17 +495,40 @@ impl JellyfinClient {
         Ok(out)
     }
 
+    /// One item with its media sources (`GET /Items?ids=`). A missing item
+    /// is reported as a `404`.
+    pub async fn item_with_sources(&self, item_id: &str) -> Result<BaseItem, ApiError> {
+        let user_id = self.require_user_id().await?;
+        let q = [
+            ("userId", user_id),
+            ("ids", item_id.to_string()),
+            ("fields", ITEM_FIELDS.to_string()),
+            ("enableImages", "false".to_string()),
+            ("enableUserData", "false".to_string()),
+        ];
+        let r: QueryResult<BaseItem> = self.get_json("/Items", &q).await?;
+        r.items
+            .into_iter()
+            .find(|i| i.id == item_id)
+            .ok_or(ApiError::Status {
+                method: Method::GET,
+                path: "/Items".into(),
+                status: StatusCode::NOT_FOUND,
+            })
+    }
+
     async fn items_page(
         &self,
         user_id: &str,
         parent_id: &str,
         include_item_types: Option<ItemKind>,
+        fields: &str,
         start: u64,
     ) -> Result<QueryResult<BaseItem>, ApiError> {
         let mut q: Vec<(&str, String)> = vec![
             ("userId", user_id.to_string()),
             ("parentId", parent_id.to_string()),
-            ("fields", ITEM_FIELDS.to_string()),
+            ("fields", fields.to_string()),
             ("enableImages", "false".into()),
             ("enableUserData", "false".into()),
             ("sortBy", "SortName".into()),

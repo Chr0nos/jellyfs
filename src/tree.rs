@@ -54,9 +54,12 @@ pub enum DirKind {
         id: String,
         kind: LibraryKind,
     },
-    /// A movie: its files come from the item's media sources, no request.
+    /// A movie: its files come from the item's media sources. When the
+    /// listing did not include them (`sources_loaded: false`, movie
+    /// libraries), they are fetched the first time the folder is listed.
     Movie {
         item: Arc<BaseItem>,
+        sources_loaded: bool,
     },
     Show {
         id: String,
@@ -355,13 +358,23 @@ fn dir_candidate(item: &BaseItem, stem: String, kind: DirKind) -> Candidate {
     }
 }
 
+/// What the listing an item comes from knows.
+#[derive(Debug, Clone, Copy)]
+struct ListingCtx {
+    /// Index of the season being listed (for episodes without one).
+    season_index: Option<i32>,
+    /// Whether the items were fetched with their media sources.
+    sources_loaded: bool,
+}
+
 /// Candidates for one item listed in a folder. Missing (virtual) items that
 /// would be files are skipped; virtual *seasons* are kept, since Jellyfin
 /// creates them for real episodes that sit outside a season folder.
-fn item_candidates(item: &BaseItem, season_index: Option<i32>) -> Vec<Candidate> {
+fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
+    let season_index = ctx.season_index;
     match item.item_type.unwrap_or(ItemKind::Other) {
         ItemKind::Movie => {
-            if is_virtual(item) || usable_sources(item).is_empty() {
+            if is_virtual(item) || (ctx.sources_loaded && usable_sources(item).is_empty()) {
                 return Vec::new();
             }
             vec![dir_candidate(
@@ -369,6 +382,7 @@ fn item_candidates(item: &BaseItem, season_index: Option<i32>) -> Vec<Candidate>
                 titled_name(item),
                 DirKind::Movie {
                     item: Arc::new(item.clone()),
+                    sources_loaded: ctx.sources_loaded,
                 },
             )]
         }
@@ -453,10 +467,11 @@ pub fn library_entries(views: &[BaseItem], filter: &[String]) -> Vec<Entry> {
 
 /// Entries for items listed under a folder (pure; sizes must be known).
 pub fn entries_from_items(items: &[BaseItem], season_index: Option<i32>) -> Vec<Entry> {
-    let cands = items
-        .iter()
-        .flat_map(|i| item_candidates(i, season_index))
-        .collect();
+    let ctx = ListingCtx {
+        season_index,
+        sources_loaded: true,
+    };
+    let cands = items.iter().flat_map(|i| item_candidates(i, ctx)).collect();
     finalize(cands)
 }
 
@@ -469,12 +484,22 @@ pub async fn load_children(
     dir: &DirKind,
     library_filter: &[String],
 ) -> Result<Vec<Entry>, ApiError> {
-    let (items, season_index) = match dir {
+    let (items, ctx) = match dir {
         DirKind::Root => {
             let views = client.user_views().await?;
             return Ok(library_entries(&views, library_filter));
         }
-        DirKind::Movie { item } => {
+        DirKind::Movie {
+            item,
+            sources_loaded,
+        } => {
+            let fetched;
+            let item = if *sources_loaded {
+                item.as_ref()
+            } else {
+                fetched = client.item_with_sources(&item.id).await?;
+                &fetched
+            };
             let mut cands = file_candidates(item, &titled_name(item));
             probe_missing_sizes(client, &mut cands).await;
             return Ok(finalize(cands));
@@ -482,23 +507,59 @@ pub async fn load_children(
         DirKind::Library {
             id,
             kind: LibraryKind::Movies,
-        } => (client.items(id, Some(ItemKind::Movie)).await?, None),
+        } => {
+            // Movie libraries are listed without media sources (an order of
+            // magnitude faster); each movie folder fetches its own.
+            let items = client.items(id, Some(ItemKind::Movie), false).await?;
+            (
+                items,
+                ListingCtx {
+                    season_index: None,
+                    sources_loaded: false,
+                },
+            )
+        }
         DirKind::Library {
             id,
             kind: LibraryKind::TvShows,
-        } => (client.items(id, Some(ItemKind::Show)).await?, None),
+        } => {
+            // Shows have no media sources: the light query is enough.
+            let items = client.items(id, Some(ItemKind::Show), false).await?;
+            (
+                items,
+                ListingCtx {
+                    season_index: None,
+                    sources_loaded: true,
+                },
+            )
+        }
         DirKind::Library {
             id,
             kind: LibraryKind::Generic,
         }
         | DirKind::Show { id }
-        | DirKind::Folder { id } => (client.items(id, None).await?, None),
-        DirKind::Season { id, index } => (client.items(id, None).await?, *index),
+        | DirKind::Folder { id } => {
+            let items = client.items(id, None, true).await?;
+            (
+                items,
+                ListingCtx {
+                    season_index: None,
+                    sources_loaded: true,
+                },
+            )
+        }
+        DirKind::Season { id, index } => {
+            let items = client.items(id, None, true).await?;
+            (
+                items,
+                ListingCtx {
+                    season_index: *index,
+                    sources_loaded: true,
+                },
+            )
+        }
     };
-    let mut cands: Vec<Candidate> = items
-        .iter()
-        .flat_map(|i| item_candidates(i, season_index))
-        .collect();
+    let mut cands: Vec<Candidate> = items.iter().flat_map(|i| item_candidates(i, ctx)).collect();
     probe_missing_sizes(client, &mut cands).await;
     Ok(finalize(cands))
 }
