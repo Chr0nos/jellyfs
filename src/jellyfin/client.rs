@@ -6,6 +6,8 @@
 //! sensitive, so neither appears in logs or `Debug` output.
 
 use std::collections::HashSet;
+
+use bytes::Bytes;
 use std::sync::RwLock;
 
 use futures::{StreamExt, TryStreamExt};
@@ -18,6 +20,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use thiserror::Error;
 use tracing::{debug, info, warn};
+
+use crate::cli::ReadEndpoint;
 
 use super::model::{
     AuthenticationResult, BaseItem, ItemKind, QueryResult, SystemInfo, major_version,
@@ -502,6 +506,78 @@ impl JellyfinClient {
             q.push(("includeItemTypes", types.as_str().to_string()));
         }
         self.get_json("/Items", &q).await
+    }
+
+    /// Read bytes `start..=end` of a media source with one `Range` request.
+    ///
+    /// The server must answer `206` with a `Content-Range` starting at `start`;
+    /// a `200` (Range ignored) is an error and its body is not read. The body
+    /// may stop short of `end` only if `Content-Range` says so.
+    pub async fn read_range(
+        &self,
+        route: ReadEndpoint,
+        item_id: &str,
+        media_source_id: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Bytes, ApiError> {
+        let (path, query): (String, Vec<(&str, &str)>) = match route {
+            ReadEndpoint::Stream => (
+                format!("/Videos/{item_id}/stream"),
+                vec![("static", "true"), ("mediaSourceId", media_source_id)],
+            ),
+            ReadEndpoint::Download => (format!("/Items/{media_source_id}/Download"), vec![]),
+        };
+        let range = format!("bytes={start}-{end}");
+        let resp = self
+            .send(Method::GET, &path, &|r| {
+                r.query(&query)
+                    .header(reqwest::header::RANGE, range.as_str())
+            })
+            .await?;
+        let status = resp.status();
+        if status != StatusCode::PARTIAL_CONTENT {
+            drop(resp);
+            return Err(if status.is_success() {
+                warn!(
+                    path,
+                    range,
+                    status = status.as_u16(),
+                    "server ignored the Range header"
+                );
+                ApiError::RangeIgnored { path, status }
+            } else {
+                ApiError::Status {
+                    method: Method::GET,
+                    path,
+                    status,
+                }
+            });
+        }
+        let cr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        let Some(cr) = cr.filter(|cr| cr.start == start && cr.end <= end) else {
+            return Err(ApiError::Decode {
+                path,
+                reason: format!("206 with a Content-Range that does not match {range}"),
+            });
+        };
+        let body = resp.bytes().await.map_err(|e| ApiError::Network {
+            method: Method::GET,
+            path: path.clone(),
+            source: e,
+        })?;
+        let expected = cr.end - cr.start + 1;
+        if body.len() as u64 != expected {
+            return Err(ApiError::Decode {
+                path,
+                reason: format!("expected {expected} bytes, got {}", body.len()),
+            });
+        }
+        Ok(body)
     }
 
     /// Size of a media source from a `Range: bytes=0-0` request on the stream

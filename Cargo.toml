@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 directories = "6.0.0"
 fuser = "0.20.0"
@@ -24,5 +25,6 @@ uuid = { version = "1.29.3", features = ["v4"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [dev-dependencies]
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 wiremock = "0.6.5"

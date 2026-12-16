@@ -18,12 +18,13 @@ use fuser::{
     BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, Filesystem,
     FopenFlags, Generation, INodeNo, KernelConfig, LockOwner, OpenAccMode, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, Request, StatxMask, TimeOrNow, WriteFlags,
 };
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tracing::{debug, trace, warn};
 
+use crate::cli::ReadEndpoint;
 use crate::meta_cache::{Child, MetaCache, MetaError, Node};
 use crate::tree::{EntryKind, ROOT_INO};
 
@@ -40,6 +41,8 @@ pub struct FsConfig {
     pub op_timeout: Duration,
     /// Block size of the data cache, used as the kernel read-ahead.
     pub block_size: u32,
+    /// Route used to read file bytes.
+    pub read_endpoint: ReadEndpoint,
 }
 
 /// Per-open-file state (read-ahead tracking comes with the block cache).
@@ -151,6 +154,16 @@ impl Inner {
         }
         reply.ok();
     }
+}
+
+/// Inclusive byte range to fetch for a `read(offset, size)` on a file of
+/// `file_size` bytes, clamped to the file; `None` past the end.
+pub fn read_range(offset: u64, size: u32, file_size: u64) -> Option<(u64, u64)> {
+    if size == 0 || offset >= file_size {
+        return None;
+    }
+    let end = offset.saturating_add(u64::from(size)).min(file_size) - 1;
+    Some((offset, end))
 }
 
 fn log_meta_error(ino: u64, e: &MetaError) {
@@ -276,7 +289,43 @@ impl Filesystem for JellyFs {
         reply: ReplyData,
     ) {
         trace!(ino = ino.0, fh = fh.0, offset, size, "read");
-        reply.error(Errno::ENOSYS);
+        let file = match self.inner.meta.node(ino.0) {
+            None => return reply.error(Errno::ENOENT),
+            Some(Node {
+                kind: EntryKind::File(f),
+                ..
+            }) => f,
+            Some(_) => return reply.error(Errno::EISDIR),
+        };
+        let range = match read_range(offset, size, file.size) {
+            Some(r) => r,
+            None => return reply.data(&[]),
+        };
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            let client = inner.meta.client();
+            let fetch = client.read_range(
+                inner.cfg.read_endpoint,
+                &file.item_id,
+                &file.media_source_id,
+                range.0,
+                range.1,
+            );
+            match tokio::time::timeout(inner.cfg.op_timeout, fetch).await {
+                Ok(Ok(bytes)) => reply.data(&bytes),
+                Ok(Err(e)) => {
+                    warn!(ino = ino.0, offset, size, error = e.chain(), "read failed");
+                    if e.errno() == libc::ENOENT {
+                        inner.meta.invalidate_parent_of(ino.0);
+                    }
+                    reply.error(Errno::from_i32(e.errno()));
+                }
+                Err(_) => {
+                    warn!(ino = ino.0, offset, size, "read timed out");
+                    reply.error(Errno::EIO);
+                }
+            }
+        });
     }
 
     fn release(
@@ -294,6 +343,31 @@ impl Filesystem for JellyFs {
             h.remove(&fh.0);
         }
         reply.ok();
+    }
+
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        // Nothing to write back on a read-only filesystem.
+        reply.ok();
+    }
+
+    fn statx(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        // ENOSYS is permanent: the kernel then serves statx(2) from getattr.
+        reply.error(Errno::ENOSYS);
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -471,5 +545,25 @@ impl Filesystem for JellyFs {
         reply: ReplyWrite,
     ) {
         reply.error(Errno::EROFS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_range;
+
+    #[test]
+    fn read_ranges() {
+        assert_eq!(read_range(0, 4096, 10_000), Some((0, 4095)));
+        assert_eq!(read_range(8192, 4096, 10_000), Some((8192, 9999)));
+        assert_eq!(read_range(9999, 4096, 10_000), Some((9999, 9999)));
+        assert_eq!(read_range(10_000, 4096, 10_000), None);
+        assert_eq!(read_range(20_000, 4096, 10_000), None);
+        assert_eq!(read_range(0, 4096, 0), None);
+        assert_eq!(read_range(0, 0, 10), None);
+        assert_eq!(
+            read_range(u64::MAX - 1, 4096, u64::MAX),
+            Some((u64::MAX - 1, u64::MAX - 1))
+        );
     }
 }

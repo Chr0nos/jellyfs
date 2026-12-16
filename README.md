@@ -22,9 +22,9 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 ```
 
 > **Status: work in progress.** The project is built milestone by milestone (see
-> [Roadmap](#roadmap)). Today **M0, M1 and M2** are done: argument parsing, password handling,
+> [Roadmap](#roadmap)). Today **M0 to M3** are done: argument parsing, password handling,
 > logging, `jellyfs check`, `jellyfs tree`, and `jellyfs mount` with browsing (`ls`, `stat`,
-> `find`). Reading file contents comes with M3. This README describes the target design and marks
+> `find`) and reading files (one HTTP request per read until the M4 cache). This README describes the target design and marks
 > which parts already exist.
 
 ## Contents
@@ -205,7 +205,7 @@ install -m600 /dev/null ~/.config/jellyfs.pw && $EDITOR ~/.config/jellyfs.pw
 jellyfs check --server … --username alice --password-file ~/.config/jellyfs.pw
 ```
 
-### Mount (browsing available now; reading in M3, background mode in M5)
+### Mount (available now; block cache in M4, background mode in M5)
 
 ```sh
 mkdir -p /mnt/jellyfin
@@ -410,8 +410,8 @@ is safe to share.
 | M0 Foundation | CLI, password input, logging, OpenAPI copy, `jellyfs check` | done |
 | M1 Client and model | pagination, item queries, tree building and naming, `jellyfs tree` | done |
 | M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | done |
-| M3 Direct reads | `read` with one `Range` request per call; choose the default read route | next |
-| M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | |
+| M3 Direct reads | `read` with one `Range` request per call; choose the default read route | done |
+| M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | next |
 | M5 Polish | deadlines, signals, background mode, end-to-end tests, systemd example | |
 
 Out of scope for V1: writing, transcoding, music, books, photos, playlists, collections, external

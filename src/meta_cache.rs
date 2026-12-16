@@ -241,7 +241,8 @@ impl MetaCache {
         );
     }
 
-    fn invalidate_parent_of(&self, ino: u64) {
+    /// Expire the listing of `ino`'s parent (the item vanished on the server).
+    pub fn invalidate_parent_of(&self, ino: u64) {
         if let Ok(mut s) = self.state.write() {
             let parent = s.nodes.get(&ino).map(|n| n.parent);
             if let Some(p) = parent {

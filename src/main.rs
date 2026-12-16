@@ -349,6 +349,7 @@ fn mount(client: JellyfinClient, args: &MountArgs, rt: tokio::runtime::Runtime) 
         mount_time: std::time::SystemTime::now(),
         op_timeout: Duration::from_secs(args.common.read_timeout),
         block_size: u32::try_from(args.block_size.saturating_mul(1024)).unwrap_or(u32::MAX),
+        read_endpoint: args.read_endpoint,
     };
     let destroyed = Arc::new(tokio::sync::Notify::new());
     let fs = JellyFs::new(meta, cfg, rt.handle().clone(), destroyed.clone());

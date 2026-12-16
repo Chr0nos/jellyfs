@@ -549,3 +549,153 @@ async fn concurrent_401s_relogin_once() {
         .count();
     assert_eq!(logins, 2, "one initial login + one single-flight re-login");
 }
+
+// ---------------------------------------------------------------------------
+// M3: Range reads against a fake server serving a 50 MiB file
+
+const FILE_LEN: u64 = 50 * 1024 * 1024;
+
+/// Deterministic content: byte i of the file.
+fn file_byte(i: u64) -> u8 {
+    let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i >> 7);
+    (x >> 24) as u8
+}
+
+fn file_slice(start: u64, end: u64) -> Vec<u8> {
+    (start..=end).map(file_byte).collect()
+}
+
+/// Serves `FILE_LEN` bytes with real `Range` support (206 + Content-Range).
+struct RangeFile;
+
+impl wiremock::Respond for RangeFile {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let Some(range) = req.headers.get("range").and_then(|v| v.to_str().ok()) else {
+            return ResponseTemplate::new(200).set_body_bytes(file_slice(0, 1023));
+        };
+        let spec = range.trim_start_matches("bytes=");
+        let (a, b) = spec.split_once('-').unwrap();
+        let start: u64 = a.parse().unwrap();
+        let end: u64 = if b.is_empty() {
+            FILE_LEN - 1
+        } else {
+            b.parse::<u64>().unwrap().min(FILE_LEN - 1)
+        };
+        if start >= FILE_LEN {
+            return ResponseTemplate::new(416);
+        }
+        ResponseTemplate::new(206)
+            .insert_header(
+                "content-range",
+                format!("bytes {start}-{end}/{FILE_LEN}").as_str(),
+            )
+            .set_body_bytes(file_slice(start, end))
+    }
+}
+
+#[tokio::test]
+async fn range_reads_both_routes() {
+    use jellyfs::cli::ReadEndpoint;
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .and(query_param("static", "true"))
+        .and(query_param("mediaSourceId", "src1"))
+        .and(AuthHeader { with_token: true })
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Items/src1/Download"))
+        .and(AuthHeader { with_token: true })
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    for route in [ReadEndpoint::Stream, ReadEndpoint::Download] {
+        // Start, a block spanning 1 MiB boundaries, a seek at 40 MiB, the last bytes.
+        for (start, end) in [
+            (0, 131_071),
+            (1_048_000, 1_049_000),
+            (40 * 1024 * 1024, 41 * 1024 * 1024 - 1),
+            (FILE_LEN - 100, FILE_LEN - 1),
+        ] {
+            let got = c
+                .read_range(route, "item1", "src1", start, end)
+                .await
+                .unwrap();
+            assert_eq!(got.len() as u64, end - start + 1, "{route:?} {start}-{end}");
+            assert!(
+                got.as_ref() == file_slice(start, end).as_slice(),
+                "{route:?} {start}-{end}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn whole_file_sha256_matches() {
+    use jellyfs::cli::ReadEndpoint;
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    // Read like the kernel: 128 KiB at a time.
+    let mut ours = Sha256::new();
+    let chunk = 128 * 1024;
+    let mut off = 0;
+    while off < FILE_LEN {
+        let end = (off + chunk - 1).min(FILE_LEN - 1);
+        ours.update(
+            c.read_range(ReadEndpoint::Stream, "item1", "src1", off, end)
+                .await
+                .unwrap(),
+        );
+        off = end + 1;
+    }
+    let expected = Sha256::digest(file_slice(0, FILE_LEN - 1));
+    assert_eq!(ours.finalize(), expected);
+}
+
+#[tokio::test]
+async fn range_ignored_is_rejected() {
+    use jellyfs::cli::ReadEndpoint;
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 4096]))
+        .mount(&server)
+        .await;
+    let err = c
+        .read_range(ReadEndpoint::Stream, "item1", "src1", 100, 199)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::RangeIgnored { .. }), "{err}");
+    assert_eq!(err.errno(), libc::EIO);
+}
+
+#[tokio::test]
+async fn mismatched_content_range_is_rejected() {
+    use jellyfs::cli::ReadEndpoint;
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-99/1000")
+                .set_body_bytes(vec![0u8; 100]),
+        )
+        .mount(&server)
+        .await;
+    let err = c
+        .read_range(ReadEndpoint::Stream, "item1", "src1", 100, 199)
+        .await
+        .unwrap_err();
+    assert_eq!(err.errno(), libc::EIO, "{err}");
+}
