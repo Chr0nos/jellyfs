@@ -11,7 +11,7 @@
 
 pkgname=jellyfs-git
 _pkgname=jellyfs
-pkgver=0.1.0.r9.g0ac4a60
+pkgver=0.1.0.r10.gce237bd
 pkgrel=1
 pkgdesc="Mount a Jellyfin library as a read-only FUSE filesystem"
 arch=('x86_64' 'aarch64')

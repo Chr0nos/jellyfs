@@ -172,14 +172,17 @@ committed HEAD of this repository (`/usr/bin/jellyfs`, depends on `fuse3`):
 yay -Bi packaging/archlinux            # or: cd packaging/archlinux && makepkg -si
 ```
 
-Elsewhere, with Cargo:
+Elsewhere, with `make` (or plain Cargo):
 
 ```sh
 git clone <repo-url> jellyfs
 cd jellyfs
-cargo build --release
-install -m755 target/release/jellyfs ~/.local/bin/
+make                                   # cargo build --release
+sudo make install                      # /usr/local/bin/jellyfs; PREFIX= and DESTDIR= are honored
+make install PREFIX=~/.local           # or for your user only
 ```
+
+`make help` lists every target (`test`, `e2e`, `lint`, `check`, `package`, `uninstall`…).
 
 ## Usage
 
@@ -359,6 +362,7 @@ duration); at `trace`, each FUSE operation.
 ```
 jellyfs/
 ├── Cargo.toml
+├── Makefile                # build, test, lint, install, package shortcuts (`make help`)
 ├── README.md
 ├── src/
 │   ├── main.rs             # binary: logging setup, password, runtime, command dispatch
@@ -366,6 +370,7 @@ jellyfs/
 │   ├── cli.rs              # clap arguments, env vars, server URL parsing
 │   ├── password.rs         # password from --password-file or stdin (SecretString)
 │   ├── state.rs            # state directory, stable device id, hostname
+│   ├── daemon.rs           # --detach: fork, setsid, report the mount result to the parent
 │   ├── jellyfin/
 │   │   ├── mod.rs
 │   │   ├── client.rs       # auth, retries, re-login on 401, paginated /Items, size probe
@@ -376,13 +381,14 @@ jellyfs/
 │   └── fs.rs               # impl fuser::Filesystem: cached answers or tokio tasks, EROFS
 ├── examples/
 │   └── api_dump.rs         # dev tool: log in and print the raw JSON of one GET
+├── packaging/
+│   └── archlinux/PKGBUILD  # jellyfs-git package
 └── tests/
     ├── fixtures/           # JSON trimmed from real Jellyfin 12.4 responses
     ├── integration.rs      # fake Jellyfin server (wiremock): auth, pagination, retries, probe
+    ├── e2e.rs              # `--features e2e`: real FUSE mounts against the fake server
     └── real_server.rs      # ignored by default: library queries against a real server
 ```
-
-Files marked with a milestone do not exist yet.
 
 How the pieces depend on each other:
 
@@ -402,7 +408,7 @@ main.rs ──► cli, password, state ──► jellyfin::client ──► jell
 
 ## Development
 
-Each milestone must pass these three checks before the next one starts:
+Each milestone must pass these three checks before the next one starts (`make check` runs them):
 
 ```sh
 cargo fmt --check
