@@ -1,0 +1,383 @@
+# jellyfs
+
+`jellyfs` mounts a [Jellyfin](https://jellyfin.org) library as a **read-only FUSE filesystem** on
+Linux. Players (mpv, VLC, Kodi) and ordinary tools (`ls`, `cp`, `find`) see movies and episodes as
+local files. Nothing is downloaded ahead of time, nothing is transcoded, and seeking is fast.
+
+```
+/mnt/jellyfin/
+├── Movies/
+│   ├── Dune (2021)/
+│   │   └── Dune (2021).mkv
+│   └── Alien (1979)/
+│       ├── Alien (1979) - Director's Cut.mkv
+│       └── Alien (1979) - Theatrical.mkv
+├── Shows/
+│   └── The Expanse (2015)/
+│       ├── Season 01/
+│       │   ├── S01E01 - Dulcinea.mkv
+│       │   └── S01E09-E10 - Critical Mass.mkv
+│       └── Specials/
+└── Home videos/
+```
+
+> **Status: work in progress.** The project is built milestone by milestone (see
+> [Roadmap](#roadmap)). Today only **M0** is done: argument parsing, password handling, logging
+> and `jellyfs check`. `tree` and `mount` print "not implemented yet". This README describes the
+> target design and marks which parts already exist.
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Command-line reference](#command-line-reference)
+- [Project organization](#project-organization)
+- [Development](#development)
+- [Roadmap](#roadmap)
+
+## How it works
+
+### The big picture
+
+```
+ mpv / cp / ls                       jellyfs process                         Jellyfin 12.x
+ ─────────────                ───────────────────────────────                ─────────────
+ open/read  ──► kernel ──►    FUSE callback (one thread)
+                 FUSE           │ data in cache? ── yes ──► reply at once
+                                │ no
+                                ▼
+                              tokio task ──── HTTP, Authorization header ──► REST API
+                                │  directory: GET /Items?parentId=…            (JSON)
+                                │  file data: GET /Videos/{id}/stream          (Range)
+                                ▼
+                              cache result, reply to the kernel
+```
+
+Two ideas carry the whole design:
+
+1. **The directory tree comes from the Jellyfin REST API.** The mount root holds one folder per
+   library. Below that, folders and files are built from Jellyfin items (movies, series, seasons,
+   episodes) and named after their metadata, not after the paths on the server's disk.
+2. **Every `read` becomes an HTTP `Range` request on the original file.** jellyfs asks for the
+   original file (`static=true`), never a transcode, so the bytes you read are the bytes on the
+   server.
+
+### Authentication
+
+jellyfs logs in as a normal Jellyfin user, so the server knows who is watching and shows a
+`jellyfs` session for that user.
+
+- `POST /Users/AuthenticateByName` with the username and password returns an access token.
+- Every request carries exactly one credential header:
+  `Authorization: MediaBrowser Client="jellyfs", Device="<hostname>", DeviceId="<id>", Version="<v>", Token="<token>"`.
+  Jellyfin 12 disables the legacy `X-Emby-*` headers and the `api_key` parameter by default, and
+  jellyfs never sends them.
+- The `DeviceId` is generated once and stored in `~/.local/state/jellyfs/device_id`, so the server
+  does not see a new device on every run.
+- If the server answers `401` (token expired or revoked), jellyfs logs in again once with the
+  password it holds in memory and replays the request. A second `401` becomes `EACCES`.
+- On exit, `POST /Sessions/Logout` closes the session so sessions do not pile up on the server.
+
+The password and token are wrapped in `secrecy::SecretString`, and the header value is marked
+sensitive. Neither ever appears in logs, not even at `trace` level.
+
+### Concurrency: the mount never freezes on the network
+
+`fuser` delivers FUSE requests on a single thread. A blocking HTTP call there would freeze the
+whole mount, including a plain `ls` in another terminal. So:
+
+- the FUSE handler holds only an `Arc` to shared state and a tokio runtime handle;
+- each callback that needs the network moves its reply object into a tokio task and returns
+  immediately; the task replies to the kernel when the data arrives;
+- data already in cache is answered directly in the callback, without spawning a task;
+- no lock is held across a network `await`.
+
+### Caches
+
+- **Metadata cache.** Each folder's listing is loaded on the first `ls` or `lookup` and kept for
+  `--metadata-ttl` seconds (300 by default). Two concurrent requests for the same folder send
+  only one HTTP request. Nothing is preloaded at mount time.
+- **Block cache.** Files are split into aligned blocks of `--block-size` KiB (4 MiB by default),
+  kept in memory with LRU eviction under a byte budget (`--cache-size`, 512 MiB by default).
+  A block being downloaded is shared, so a second reader waits for it instead of downloading it
+  again. Without this cache, every kernel `read` (about 128 KiB) would cost a round trip and video
+  would stutter.
+- **Read-ahead.** On sequential reads, the next `--readahead` blocks are fetched in the
+  background. After a seek, read-ahead waits for a second sequential read. This keeps a player
+  that probes the end of a file (an MKV index, for example) from triggering megabytes of useless
+  downloads. `--max-fetches` caps concurrent downloads, and kernel reads have priority over
+  read-ahead.
+
+### Naming rules
+
+| Node | Name |
+| --- | --- |
+| Library | its Jellyfin name |
+| Movie folder | `Name (Year)` |
+| Movie file | `Name (Year).ext`, or `Name (Year) - <version>.ext` with several versions |
+| Series folder | `Name (Year)` |
+| Season folder | `Season 01`, or `Specials` for season 0 |
+| Episode file | `S01E01 - Title.ext`; multi-episode `S01E09-E10 - Title.ext` |
+| Generic libraries (mixed, home videos) | folders as they are on the server |
+
+`/` in names becomes `∕` (U+2215), and names are truncated to 255 bytes. Duplicate names in a
+folder get ` (2)`, ` (3)`… before the extension. Inodes are stable hashes of the Jellyfin ids,
+so a file keeps the same inode across mounts.
+
+Skipped: missing (virtual) episodes and remote or `.strm` sources. Music, books, photos,
+playlists and collections are not exposed in V1.
+
+### Errors
+
+| Situation | What the program sees |
+| --- | --- |
+| Unknown name, item deleted on the server | `ENOENT` |
+| Any write (`touch`, `rm`, `echo >`, `mv`…) | `EROFS` "Read-only file system" |
+| Network error, timeout, `5xx` after retries, server ignoring `Range` | `EIO` |
+| Login rejected, access denied | `EACCES` |
+
+Network errors and `5xx` are retried with backoff (200, 400, 800 ms, `--retries` times). Other
+`4xx` codes are not retried. Each operation has a deadline (`--read-timeout`), so a slow or dead
+server returns an error instead of hanging the program that reads.
+
+## Requirements
+
+- Linux with FUSE 3: the `fuse3` package (`fusermount3` must exist) and access to `/dev/fuse`.
+- A Jellyfin server **12.0 or later**. Older servers are refused with a clear message.
+- A Rust stable toolchain to build.
+- Optional: for `--allow-other` (other users, such as a media-center account, reading the
+  mount), uncomment `user_allow_other` in `/etc/fuse.conf`.
+
+## Installation
+
+```sh
+git clone <repo-url> jellyfs
+cd jellyfs
+cargo build --release
+install -m755 target/release/jellyfs ~/.local/bin/
+```
+
+## Usage
+
+### Check the connection (available now)
+
+```
+$ jellyfs check --server https://jellyfin.example.org --username alice
+Password for alice@jellyfin.example.org:
+Server:    https://jellyfin.example.org (MyServer 12.4.0)
+Login:     ok (user id 4f0c…)
+Version:   12.4.0
+Libraries: 3
+  - Movies [movies] id=…
+  - Shows [tvshows] id=…
+  - Music [music] id=…  (not exposed in V1)
+```
+
+`check` exits with a non-zero code and a readable message if the server is unreachable, is not
+Jellyfin, is older than 12.0, or rejects the credentials.
+
+The server URL may be `http://` or `https://`, with an optional base path when Jellyfin sits
+behind a reverse proxy (`https://example.org/jellyfin`). Without a scheme, `http://` is assumed.
+jellyfs warns when the password would travel over plain HTTP to a non-local host.
+
+### Giving the password
+
+There is deliberately **no `--password` flag and no password environment variable**: the first
+would show up in `ps` and shell history, the second in `/proc/<pid>/environ`. The password comes
+from one of:
+
+```sh
+# 1. Interactive prompt (no echo) when stdin is a terminal
+jellyfs check --server … --username alice
+
+# 2. Piped from a password manager: the first line of stdin is read silently
+pass show jellyfin/alice | jellyfs check --server … --username alice
+
+# 3. A file: its first line is the password; jellyfs warns unless the mode is 0600
+install -m600 /dev/null ~/.config/jellyfs.pw && $EDITOR ~/.config/jellyfs.pw
+jellyfs check --server … --username alice --password-file ~/.config/jellyfs.pw
+```
+
+### Mount (planned, milestones M2 to M5)
+
+```sh
+mkdir -p /mnt/jellyfin
+jellyfs mount --server https://jellyfin.example.org --username alice /mnt/jellyfin
+mpv "/mnt/jellyfin/Movies/Dune (2021)/Dune (2021).mkv"
+fusermount3 -u /mnt/jellyfin
+```
+
+Without `--foreground`, `mount` asks for the password, logs in, then forks to the background and
+returns once the mount is live. Background logs go to `~/.local/state/jellyfs/jellyfs.log`.
+In the foreground, `Ctrl-C` (or `SIGTERM`) logs out and unmounts cleanly.
+
+### Print the tree without mounting (planned, milestone M1)
+
+```sh
+jellyfs tree --server … --username alice --library Shows --depth 2
+```
+
+### Running as a systemd user service (planned)
+
+`~/.config/systemd/user/jellyfs.service`:
+
+```ini
+[Unit]
+Description=Jellyfin FUSE mount
+After=network-online.target
+
+[Service]
+Environment=JELLYFS_SERVER=https://jellyfin.example.org
+Environment=JELLYFS_USERNAME=alice
+# Either a 0600 file…
+ExecStart=%h/.local/bin/jellyfs mount --foreground --password-file %h/.config/jellyfs.pw %h/media/jellyfin
+# …or a systemd credential:
+# LoadCredential=jellyfs.pw:%h/.config/jellyfs.pw
+# ExecStart=%h/.local/bin/jellyfs mount --foreground --password-file ${CREDENTIALS_DIRECTORY}/jellyfs.pw %h/media/jellyfin
+ExecStop=/usr/bin/fusermount3 -u %h/media/jellyfin
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now jellyfs
+```
+
+### Keep `updatedb` out of the mount
+
+`locate`'s nightly indexer would otherwise walk the whole library through the network. Add the
+mount point to `PRUNEPATHS` in `/etc/updatedb.conf`:
+
+```
+PRUNEPATHS="/tmp /var/spool /media /mnt/jellyfin"
+```
+
+`fuse.jellyfin` can also go in `PRUNEFS`.
+
+## Command-line reference
+
+Shared by every command:
+
+| Argument | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--server <URL>` | `JELLYFS_SERVER` | required | Jellyfin server URL |
+| `--username <NAME>` | `JELLYFS_USERNAME` | required | Jellyfin user to log in as |
+| `--password-file <PATH>` | `JELLYFS_PASSWORD_FILE` | stdin | First line is the password |
+| `--log-level <LEVEL>` | `JELLYFS_LOG` | `RUST_LOG`, else `info` | `error`, `warn`, `info`, `debug`, `trace` |
+| `--connect-timeout <S>` | | `10` | Connection timeout, seconds |
+| `--read-timeout <S>` | | `30` | Read timeout and overall deadline per operation, seconds |
+| `--retries <N>` | | `3` | Retries on network errors and `5xx` |
+
+`mount` only:
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `<MOUNTPOINT>` | required | Existing empty folder |
+| `--foreground` | off | Stay attached to the terminal |
+| `--allow-other` | off | Let other users read the mount (needs `user_allow_other`) |
+| `--library <NAME>` | all | Only expose this library, by name or id; repeatable |
+| `--read-endpoint <stream\|download>` | `stream` | `/Videos/{id}/stream?static=true` or `/Items/{id}/Download` |
+| `--metadata-ttl <S>` | `300` | How long a folder listing stays cached |
+| `--block-size <KIB>` | `4096` | Block cache unit |
+| `--cache-size <MIB>` | `512` | Block cache budget |
+| `--readahead <N>` | `2` | Blocks fetched ahead on sequential reads |
+| `--max-fetches <N>` | `8` | Concurrent downloads |
+
+`tree` only: `--depth <N>`, `--library <NAME>` (repeatable).
+
+`--log-level` applies to jellyfs only, with dependencies kept at `warn`. `RUST_LOG` is used as-is
+when `--log-level` is absent. At `debug`, each HTTP request is logged (method, path, status,
+duration); at `trace`, each FUSE operation.
+
+## Project organization
+
+```
+jellyfs/
+├── Cargo.toml
+├── README.md
+├── docs/
+│   ├── openapi.json        # the server's OpenAPI spec (12.4.0), the API source of truth
+│   └── NOTES.md            # differences found against the spec, decisions, test results
+├── src/
+│   ├── main.rs             # binary: logging setup, password, runtime, command dispatch
+│   ├── lib.rs              # library root: everything below is testable without the binary
+│   ├── cli.rs              # clap arguments, env vars, server URL parsing
+│   ├── password.rs         # password from --password-file or stdin (SecretString)
+│   ├── state.rs            # state directory, stable device id, hostname
+│   ├── jellyfin/
+│   │   ├── mod.rs
+│   │   ├── client.rs       # auth header, login/logout, retries, re-login on 401, errno mapping
+│   │   └── model.rs        # serde structs: trimmed BaseItemDto, MediaSourceInfo, SystemInfo
+│   ├── tree.rs             # (M1) Jellyfin items → named nodes and stable inodes
+│   ├── meta_cache.rs       # (M2) directory listings with TTL and request dedup
+│   ├── block_cache.rs      # (M4) data blocks, LRU, in-flight sharing, read-ahead
+│   └── fs.rs               # (M2) impl fuser::Filesystem
+└── tests/
+    ├── fixtures/           # (M1) sample JSON responses from Jellyfin
+    └── integration.rs      # fake Jellyfin server (wiremock): auth flow, errors
+```
+
+Files marked with a milestone do not exist yet.
+
+How the pieces depend on each other:
+
+```
+main.rs ──► cli, password, state ──► jellyfin::client ──► jellyfin::model
+   │
+   └──► fs.rs ──► meta_cache ──► tree ──► jellyfin::client
+              └─► block_cache ─────────► jellyfin::client
+```
+
+- **`lib.rs` vs `main.rs`.** The library holds all logic and uses `thiserror` error types
+  (`ApiError` maps itself to an errno for FUSE). The binary is thin glue using `anyhow` for
+  readable error chains. This split lets `tests/integration.rs` drive the real client against a
+  fake server.
+- **`jellyfin/`** is the only module that speaks HTTP. The rest of the code sees typed results
+  and `ApiError`.
+- **`docs/openapi.json`** is the reference for every endpoint, parameter and field used.
+  When it disagrees with the design spec, the OpenAPI wins and the difference goes into
+  `docs/NOTES.md`.
+
+## Development
+
+Each milestone must pass these three checks before the next one starts:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Tests come in three levels:
+
+- **Unit tests** (in each module, no network): CLI parsing, password reading, URL normalization,
+  header format, secrets absent from `Debug` output; later naming, inodes, block math and
+  read-ahead detection.
+- **Integration tests** (`tests/integration.rs`, wiremock fake server): login, wrong password,
+  old server refused, non-Jellyfin URL, unreachable server; later pagination, retries, re-auth
+  and `Range` handling on a generated 50 MiB file.
+- **End-to-end tests** (planned, `cargo test --features e2e`, need `/dev/fuse`): a real mount
+  against the fake server, checking `ls -R`, SHA-256 of a file read with `cat`, seeks with `dd`,
+  write attempts failing with `EROFS`, and behaviour with the server down.
+
+To see what jellyfs sends, run with `--log-level debug`. Secrets are never printed, so the output
+is safe to share.
+
+## Roadmap
+
+| Milestone | Content | Status |
+| --- | --- | --- |
+| M0 Foundation | CLI, password input, logging, OpenAPI copy, `jellyfs check` | done |
+| M1 Client and model | pagination, item queries, tree building and naming, `jellyfs tree` | next |
+| M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | |
+| M3 Direct reads | `read` with one `Range` request per call; choose the default read route | |
+| M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | |
+| M5 Polish | deadlines, signals, background mode, end-to-end tests, systemd example | |
+
+Out of scope for V1: writing, transcoding, music, books, photos, playlists, collections, external
+subtitles, playback progress reporting, macOS and Windows, and a persistent disk cache.
