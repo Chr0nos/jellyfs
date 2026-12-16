@@ -22,9 +22,10 @@ use fuser::{
 };
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use tracing::{debug, trace, warn};
 
-use crate::cli::ReadEndpoint;
+use crate::block_cache::{BlockCache, FileSource, SeqState};
 use crate::meta_cache::{Child, MetaCache, MetaError, Node};
 use crate::tree::{EntryKind, ROOT_INO};
 
@@ -41,19 +42,21 @@ pub struct FsConfig {
     pub op_timeout: Duration,
     /// Block size of the data cache, used as the kernel read-ahead.
     pub block_size: u32,
-    /// Route used to read file bytes.
-    pub read_endpoint: ReadEndpoint,
+    /// Blocks fetched ahead on sequential reads.
+    pub readahead: u64,
 }
 
 /// Per-open-file state (read-ahead tracking comes with the block cache).
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 struct OpenFile {
-    #[allow(dead_code)]
-    ino: u64,
+    seq: SeqState,
+    /// Read-ahead downloads started for this handle, cancelled on release.
+    readahead: Vec<AbortHandle>,
 }
 
 pub struct Inner {
     pub meta: MetaCache,
+    pub blocks: Arc<BlockCache>,
     cfg: FsConfig,
     handles: Mutex<HashMap<u64, OpenFile>>,
     next_fh: AtomicU64,
@@ -67,10 +70,17 @@ pub struct JellyFs {
 
 impl JellyFs {
     /// `destroyed` is notified when the kernel ends the session (unmount).
-    pub fn new(meta: MetaCache, cfg: FsConfig, rt: Handle, destroyed: Arc<Notify>) -> Self {
+    pub fn new(
+        meta: MetaCache,
+        blocks: Arc<BlockCache>,
+        cfg: FsConfig,
+        rt: Handle,
+        destroyed: Arc<Notify>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 meta,
+                blocks,
                 cfg,
                 handles: Mutex::new(HashMap::new()),
                 next_fh: AtomicU64::new(1),
@@ -123,6 +133,31 @@ impl Inner {
                 warn!(ino, "folder load timed out");
                 Err(Errno::EIO)
             }
+        }
+    }
+
+    /// Update the handle's sequential-read state and start read-ahead.
+    fn schedule_readahead(&self, fh: u64, src: &FileSource, start: u64, end: u64) {
+        let blocks = self.blocks.blocks_of(start, end);
+        let count = self.blocks.block_count(src.size);
+        let plan = match self.handles.lock() {
+            Ok(mut h) => match h.get_mut(&fh) {
+                Some(of) => of
+                    .seq
+                    .on_read(blocks.start, blocks.end - 1, count, self.cfg.readahead),
+                None => return,
+            },
+            Err(_) => return,
+        };
+        if plan.is_empty() {
+            return;
+        }
+        let started = self.blocks.prefetch(src, plan);
+        if let Ok(mut h) = self.handles.lock()
+            && let Some(of) = h.get_mut(&fh)
+        {
+            of.readahead.retain(|t| !t.is_finished());
+            of.readahead.extend(started);
         }
     }
 
@@ -270,7 +305,7 @@ impl Filesystem for JellyFs {
             Some(_) => {
                 let fh = self.inner.next_fh.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut h) = self.inner.handles.lock() {
-                    h.insert(fh, OpenFile { ino: ino.0 });
+                    h.insert(fh, OpenFile::default());
                 }
                 reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE);
             }
@@ -297,24 +332,28 @@ impl Filesystem for JellyFs {
             }) => f,
             Some(_) => return reply.error(Errno::EISDIR),
         };
-        let range = match read_range(offset, size, file.size) {
-            Some(r) => r,
-            None => return reply.data(&[]),
+        let Some((start, end)) = read_range(offset, size, file.size) else {
+            return reply.data(&[]);
         };
+        let src = FileSource {
+            ino: ino.0,
+            item_id: file.item_id,
+            media_source_id: file.media_source_id,
+            size: file.size,
+        };
+        self.inner.schedule_readahead(fh.0, &src, start, end);
+        // Fast path: every block already cached, reply without a task.
+        if let Some(data) = self.inner.blocks.read_cached(&src, start, end) {
+            reply.data(&data);
+            return;
+        }
         let inner = self.inner.clone();
         self.rt.spawn(async move {
-            let client = inner.meta.client();
-            let fetch = client.read_range(
-                inner.cfg.read_endpoint,
-                &file.item_id,
-                &file.media_source_id,
-                range.0,
-                range.1,
-            );
-            match tokio::time::timeout(inner.cfg.op_timeout, fetch).await {
+            let read = inner.blocks.read(&src, start, end);
+            match tokio::time::timeout(inner.cfg.op_timeout, read).await {
                 Ok(Ok(bytes)) => reply.data(&bytes),
                 Ok(Err(e)) => {
-                    warn!(ino = ino.0, offset, size, error = e.chain(), "read failed");
+                    warn!(ino = ino.0, offset, size, error = %e, "read failed");
                     if e.errno() == libc::ENOENT {
                         inner.meta.invalidate_parent_of(ino.0);
                     }
@@ -339,8 +378,14 @@ impl Filesystem for JellyFs {
         reply: ReplyEmpty,
     ) {
         trace!(fh = fh.0, "release");
-        if let Ok(mut h) = self.inner.handles.lock() {
-            h.remove(&fh.0);
+        let state = self
+            .inner
+            .handles
+            .lock()
+            .ok()
+            .and_then(|mut h| h.remove(&fh.0));
+        for task in state.map(|s| s.readahead).unwrap_or_default() {
+            task.abort();
         }
         reply.ok();
     }

@@ -569,6 +569,21 @@ fn file_slice(start: u64, end: u64) -> Vec<u8> {
 /// Serves `FILE_LEN` bytes with real `Range` support (206 + Content-Range).
 struct RangeFile;
 
+/// Same, with a delay so concurrent requests overlap.
+struct DelayedRangeFile;
+
+impl RangeFile {
+    fn delayed(self) -> DelayedRangeFile {
+        DelayedRangeFile
+    }
+}
+
+impl wiremock::Respond for DelayedRangeFile {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        RangeFile.respond(req).set_delay(Duration::from_millis(200))
+    }
+}
+
 impl wiremock::Respond for RangeFile {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let Some(range) = req.headers.get("range").and_then(|v| v.to_str().ok()) else {
@@ -748,4 +763,170 @@ async fn movie_library_lists_light_then_fetches_sources() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, "Dune (2021).mkv");
     assert_eq!(files[0].size(), 42);
+}
+
+// ---------------------------------------------------------------------------
+// M4: block cache
+
+async fn block_setup(
+    block_size: u64,
+    budget: u64,
+) -> (
+    MockServer,
+    std::sync::Arc<jellyfs::block_cache::BlockCache>,
+    jellyfs::block_cache::FileSource,
+) {
+    use jellyfs::block_cache::{BlockCache, FileSource};
+    use jellyfs::cli::ReadEndpoint;
+    let server = MockServer::start().await;
+    let c = std::sync::Arc::new(logged_in(&server, 500).await);
+    let cache = BlockCache::new(
+        c,
+        ReadEndpoint::Stream,
+        block_size,
+        budget,
+        8,
+        tokio::runtime::Handle::current(),
+    );
+    let src = FileSource {
+        ino: 42,
+        item_id: "item1".into(),
+        media_source_id: "src1".into(),
+        size: FILE_LEN,
+    };
+    (server, cache, src)
+}
+
+async fn stream_requests(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/Videos/item1/stream")
+        .map(|r| {
+            r.headers
+                .get("range")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn concurrent_reads_share_one_block_download() {
+    let (server, cache, src) = block_setup(4 * 1024 * 1024, 64 * 1024 * 1024).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(RangeFile.delayed())
+        .mount(&server)
+        .await;
+    let reads = (0..8u64).map(|k| {
+        let (cache, src) = (cache.clone(), src.clone());
+        async move { cache.read(&src, k * 4096, k * 4096 + 4095).await }
+    });
+    for (k, r) in futures::future::join_all(reads)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        let k = k as u64;
+        assert!(r.unwrap().as_ref() == file_slice(k * 4096, k * 4096 + 4095).as_slice());
+    }
+    assert_eq!(stream_requests(&server).await, ["bytes=0-4194303"]);
+    // Cached now: no new request, and the sync path sees it.
+    assert!(cache.read_cached(&src, 100, 200).is_some());
+    cache.read(&src, 0, 10).await.unwrap();
+    assert_eq!(stream_requests(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn read_spanning_two_blocks_and_partial_last_block() {
+    let bs = 4 * 1024 * 1024;
+    let (server, cache, src) = block_setup(bs, 64 * 1024 * 1024).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    let (start, end) = (bs - 1000, bs + 999);
+    let got = cache.read(&src, start, end).await.unwrap();
+    assert!(got.as_ref() == file_slice(start, end).as_slice());
+    let mut reqs = stream_requests(&server).await;
+    reqs.sort();
+    assert_eq!(reqs, ["bytes=0-4194303", "bytes=4194304-8388607"]);
+    // 50 MiB is not a multiple of 4 MiB × 13: the last block is partial and clamped.
+    let last = FILE_LEN / bs;
+    let got = cache.read(&src, FILE_LEN - 10, FILE_LEN - 1).await.unwrap();
+    assert!(got.as_ref() == file_slice(FILE_LEN - 10, FILE_LEN - 1).as_slice());
+    assert!(stream_requests(&server).await.contains(&format!(
+        "bytes={}-{}",
+        last * bs,
+        FILE_LEN - 1
+    )));
+}
+
+#[tokio::test]
+async fn failed_block_not_cached() {
+    let (server, cache, src) = block_setup(1024 * 1024, 64 * 1024 * 1024).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(RangeFile)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    let err = cache.read(&src, 0, 99).await.unwrap_err();
+    assert_eq!(err.errno(), libc::ENOENT);
+    assert!(cache.read_cached(&src, 0, 99).is_none());
+    let ok = cache.read(&src, 0, 99).await.unwrap();
+    assert!(ok.as_ref() == file_slice(0, 99).as_slice());
+}
+
+#[tokio::test]
+async fn cache_stays_within_budget() {
+    let bs = 1024 * 1024;
+    let (server, cache, src) = block_setup(bs, 4 * bs).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    for i in 0..10 {
+        cache.read(&src, i * bs, i * bs + 10).await.unwrap();
+        assert!(cache.used_bytes() <= 4 * bs);
+    }
+    assert!(cache.read_cached(&src, 9 * bs, 9 * bs + 10).is_some());
+    assert!(cache.read_cached(&src, 0, 10).is_none());
+}
+
+#[tokio::test]
+async fn prefetch_skips_present_blocks() {
+    let bs = 1024 * 1024;
+    let (server, cache, src) = block_setup(bs, 64 * bs).await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/item1/stream"))
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    cache.read(&src, 0, 10).await.unwrap();
+    let handles = cache.prefetch(&src, 0..3);
+    assert_eq!(handles.len(), 2, "block 0 is cached");
+    for _ in 0..100 {
+        if cache.read_cached(&src, bs, 3 * bs - 1).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cache.read_cached(&src, bs, 3 * bs - 1).is_some());
+    assert!(cache.prefetch(&src, 0..3).is_empty());
+    assert_eq!(stream_requests(&server).await.len(), 3);
 }

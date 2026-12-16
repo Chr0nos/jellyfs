@@ -1,5 +1,6 @@
 //! jellyfs: a read-only FUSE filesystem for Jellyfin.
 
+pub mod block_cache;
 pub mod cli;
 pub mod fs;
 pub mod jellyfin;

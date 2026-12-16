@@ -18,7 +18,21 @@ use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
 use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, load_children};
 use jellyfs::{password, state};
 
+/// Serve allocations of 1 MiB and more (cache blocks, HTTP bodies) with their
+/// own mmap, so an evicted block goes back to the OS. glibc otherwise raises
+/// its mmap threshold after the first free and serves later blocks from
+/// per-thread heaps that it rarely trims: measured on a 4 GiB read with a
+/// 512 MiB cache, peak RSS 772 MiB without this, 543 MiB with it.
+fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only changes allocator parameters; called before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
 fn main() -> ExitCode {
+    tune_allocator();
     let cli = Cli::parse();
     if let Err(e) = init_logging(cli.command.common()) {
         eprintln!("jellyfs: error: {e:#}");
@@ -349,10 +363,18 @@ fn mount(client: JellyfinClient, args: &MountArgs, rt: tokio::runtime::Runtime) 
         mount_time: std::time::SystemTime::now(),
         op_timeout: Duration::from_secs(args.common.read_timeout),
         block_size: u32::try_from(args.block_size.saturating_mul(1024)).unwrap_or(u32::MAX),
-        read_endpoint: args.read_endpoint,
+        readahead: u64::from(args.readahead),
     };
+    let blocks = jellyfs::block_cache::BlockCache::new(
+        client.clone(),
+        args.read_endpoint,
+        args.block_size.saturating_mul(1024),
+        args.cache_size.saturating_mul(1024 * 1024),
+        args.max_fetches as usize,
+        rt.handle().clone(),
+    );
     let destroyed = Arc::new(tokio::sync::Notify::new());
-    let fs = JellyFs::new(meta, cfg, rt.handle().clone(), destroyed.clone());
+    let fs = JellyFs::new(meta, blocks, cfg, rt.handle().clone(), destroyed.clone());
 
     let mut config = fuser::Config::default();
     config.mount_options = vec![

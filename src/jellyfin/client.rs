@@ -599,18 +599,34 @@ impl JellyfinClient {
                 reason: format!("206 with a Content-Range that does not match {range}"),
             });
         };
-        let body = resp.bytes().await.map_err(|e| ApiError::Network {
-            method: Method::GET,
-            path: path.clone(),
-            source: e,
-        })?;
+        // Read into a buffer of exactly the expected size: `bytes()` grows its
+        // buffer and can leave a block in an allocation larger than its length,
+        // which the block cache's byte budget would not see.
         let expected = cr.end - cr.start + 1;
+        let mut resp = resp;
+        let mut body = bytes::BytesMut::with_capacity(expected as usize);
+        loop {
+            let chunk = resp.chunk().await.map_err(|e| ApiError::Network {
+                method: Method::GET,
+                path: path.clone(),
+                source: e,
+            })?;
+            let Some(chunk) = chunk else { break };
+            if (body.len() + chunk.len()) as u64 > expected {
+                return Err(ApiError::Decode {
+                    path,
+                    reason: format!("body longer than the {expected} bytes announced"),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
         if body.len() as u64 != expected {
             return Err(ApiError::Decode {
                 path,
                 reason: format!("expected {expected} bytes, got {}", body.len()),
             });
         }
+        let body = body.freeze();
         Ok(body)
     }
 
