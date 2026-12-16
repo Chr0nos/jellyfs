@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, MountArgs, TreeArgs};
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
 use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, load_children};
-use jellyfs::{password, state};
+use jellyfs::{daemon, password, state};
 
 /// Serve allocations of 1 MiB and more (cache blocks, HTTP bodies) with their
 /// own mmap, so an evicted block goes back to the OS. glibc otherwise raises
@@ -34,7 +34,8 @@ fn tune_allocator() {
 fn main() -> ExitCode {
     tune_allocator();
     let cli = Cli::parse();
-    if let Err(e) = init_logging(cli.command.common()) {
+    let detach = matches!(&cli.command, Command::Mount(m) if m.detach);
+    if let Err(e) = init_logging(cli.command.common(), detach) {
         eprintln!("jellyfs: error: {e:#}");
         return ExitCode::FAILURE;
     }
@@ -49,7 +50,7 @@ fn main() -> ExitCode {
 
 /// `--log-level`/`JELLYFS_LOG` applies to jellyfs only (dependencies stay at
 /// `warn`); otherwise `RUST_LOG` is used as-is; otherwise `info`.
-fn init_logging(common: &CommonArgs) -> Result<()> {
+fn init_logging(common: &CommonArgs, detach: bool) -> Result<()> {
     let filter = match (&common.log_level, std::env::var("RUST_LOG")) {
         (Some(level), _) => {
             let level = level.trim().to_ascii_lowercase();
@@ -63,8 +64,10 @@ fn init_logging(common: &CommonArgs) -> Result<()> {
         }
         _ => EnvFilter::new("warn,jellyfs=info"),
     };
+    // After `--detach`, stderr becomes the log file: no colour codes there.
     tracing_subscriber::fmt()
         .compact()
+        .with_ansi(!detach && std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .init();
@@ -83,6 +86,25 @@ fn run(cli: Cli) -> Result<()> {
 
     let state_dir = state::state_dir()?;
     let device_id = state::load_or_create_device_id(&state_dir)?;
+
+    // Background mode: check what can be checked here, then fork before any
+    // thread, runtime or HTTP client exists. Only the child returns.
+    let mut cli = cli;
+    let mut reporter = None;
+    if let Command::Mount(args) = &mut cli.command
+        && args.detach
+    {
+        check_mountpoint(&args.mountpoint)?;
+        args.mountpoint = std::fs::canonicalize(&args.mountpoint)
+            .with_context(|| format!("cannot resolve {}", args.mountpoint.display()))?;
+        let log = state_dir.join("jellyfs.log");
+        reporter =
+            Some(daemon::detach(&log).with_context(|| {
+                format!("cannot start in the background (log {})", log.display())
+            })?);
+        tracing::info!(pid = std::process::id(), "running in the background");
+    }
+
     let client = JellyfinClient::new(ClientConfig {
         server: common.server.clone(),
         username: common.username.clone(),
@@ -102,7 +124,13 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check(args) => rt.block_on(check(&client, &args)),
         Command::Tree(args) => rt.block_on(tree(client, &args)),
-        Command::Mount(args) => mount(client, &args, rt),
+        Command::Mount(args) => {
+            let res = mount(client, &args, rt, &mut reporter);
+            if let (Err(e), Some(r)) = (&res, reporter.take()) {
+                r.err(&format!("{e:#}"));
+            }
+            res
+        }
     }
 }
 
@@ -326,14 +354,16 @@ fn check_mountpoint(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn mount(client: JellyfinClient, args: &MountArgs, rt: tokio::runtime::Runtime) -> Result<()> {
+fn mount(
+    client: JellyfinClient,
+    args: &MountArgs,
+    rt: tokio::runtime::Runtime,
+    reporter: &mut Option<daemon::Reporter>,
+) -> Result<()> {
     use jellyfs::fs::{FsConfig, JellyFs};
     use jellyfs::meta_cache::MetaCache;
 
     check_mountpoint(&args.mountpoint)?;
-    if !args.foreground {
-        warn!("background mode is not implemented yet: staying in the foreground");
-    }
 
     // Fail before mounting if the server is unreachable or the login fails.
     let views = rt.block_on(async {
@@ -362,14 +392,14 @@ fn mount(client: JellyfinClient, args: &MountArgs, rt: tokio::runtime::Runtime) 
         gid,
         mount_time: std::time::SystemTime::now(),
         op_timeout: Duration::from_secs(args.common.read_timeout),
-        block_size: u32::try_from(args.block_size.saturating_mul(1024)).unwrap_or(u32::MAX),
+        block_size: u32::try_from(args.block_size).unwrap_or(u32::MAX),
         readahead: u64::from(args.readahead),
     };
     let blocks = jellyfs::block_cache::BlockCache::new(
         client.clone(),
         args.read_endpoint,
-        args.block_size.saturating_mul(1024),
-        args.cache_size.saturating_mul(1024 * 1024),
+        args.block_size,
+        args.cache_size,
         args.max_fetches as usize,
         rt.handle().clone(),
     );
@@ -393,9 +423,20 @@ fn mount(client: JellyfinClient, args: &MountArgs, rt: tokio::runtime::Runtime) 
     tracing::info!(
         mountpoint = %args.mountpoint.display(),
         libraries = libraries.len(),
-        "mounted; unmount with `fusermount3 -u {}` or Ctrl-C",
-        args.mountpoint.display()
+        cache = %jellyfs::cli::format_size(args.cache_size),
+        block = %jellyfs::cli::format_size(args.block_size),
+        "mounted; unmount with `fusermount3 -u {}`{}",
+        args.mountpoint.display(),
+        if args.detach { "" } else { " or Ctrl-C" }
     );
+    if let Some(r) = reporter.take() {
+        r.ok(&format!(
+            "mounted {} on {}; unmount with `fusermount3 -u {}`",
+            args.common.server,
+            args.mountpoint.display(),
+            args.mountpoint.display()
+        ));
+    }
 
     // Wait for Ctrl-C, SIGTERM, or an external unmount.
     let signalled = rt.block_on(async {

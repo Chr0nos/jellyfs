@@ -2,6 +2,7 @@
 
 pub mod block_cache;
 pub mod cli;
+pub mod daemon;
 pub mod fs;
 pub mod jellyfin;
 pub mod meta_cache;

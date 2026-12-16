@@ -21,12 +21,9 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 └── Home videos/
 ```
 
-> **Status: work in progress.** The project is built milestone by milestone (see
-> [Roadmap](#roadmap)). Today **M0 to M4** are done: argument parsing, password handling,
-> logging, `jellyfs check`, `jellyfs tree`, and `jellyfs mount` with browsing (`ls`, `stat`,
-> `find`) and reading files through a block cache with read-ahead (~120 MiB/s on a gigabit LAN,
-> seeks answered in ~150 ms). This README describes the target design and marks
-> which parts already exist.
+> **Status: V1 complete** (milestones M0 to M5, see [Roadmap](#roadmap)): `check`, `tree` and
+> `mount`, in the foreground or in the background, with a block cache and read-ahead
+> (~120 MiB/s on a gigabit LAN, seeks answered in ~150 ms).
 
 ## Contents
 
@@ -101,7 +98,7 @@ whole mount, including a plain `ls` in another terminal. So:
 - **Metadata cache.** Each folder's listing is loaded on the first `ls` or `lookup` and kept for
   `--metadata-ttl` seconds (300 by default). Two concurrent requests for the same folder send
   only one HTTP request. Nothing is preloaded at mount time.
-- **Block cache.** Files are split into aligned blocks of `--block-size` KiB (4 MiB by default),
+- **Block cache.** Files are split into aligned blocks of `--block-size` (4 MiB by default),
   kept in memory with LRU eviction under a byte budget (`--cache-size`, 512 MiB by default).
   A block being downloaded is shared, so a second reader waits for it instead of downloading it
   again. Without this cache, every kernel `read` (about 128 KiB) would cost a round trip and video
@@ -206,18 +203,36 @@ install -m600 /dev/null ~/.config/jellyfs.pw && $EDITOR ~/.config/jellyfs.pw
 jellyfs check --server … --username alice --password-file ~/.config/jellyfs.pw
 ```
 
-### Mount (available now; background mode in M5)
+### Mount
 
 ```sh
 mkdir -p /mnt/jellyfin
 jellyfs mount --server https://jellyfin.example.org --username alice /mnt/jellyfin
+# in another terminal:
 mpv "/mnt/jellyfin/Movies/Dune (2021)/Dune (2021).mkv"
-fusermount3 -u /mnt/jellyfin
 ```
 
-Without `--foreground`, `mount` asks for the password, logs in, then forks to the background and
-returns once the mount is live. Background logs go to `~/.local/state/jellyfs/jellyfs.log`.
-In the foreground, `Ctrl-C` (or `SIGTERM`) logs out and unmounts cleanly.
+By default `mount` stays in the foreground and logs to the terminal. `Ctrl-C`, `SIGTERM` or
+`fusermount3 -u /mnt/jellyfin` from elsewhere unmounts, logs out of Jellyfin and exits.
+
+**Background mode.** With `--detach` (`-d`), `mount` asks for the password, then returns once the
+mount is live, printing the background process id. Errors (wrong password, server unreachable,
+mount point busy) are still printed in the terminal, with exit code 1. Logs go to
+`~/.local/state/jellyfs/jellyfs.log`. Unmount with `fusermount3 -u /mnt/jellyfin`.
+
+```
+$ jellyfs mount -d --server https://jellyfin.example.org --username alice /mnt/jellyfin
+Password for alice@jellyfin.example.org:
+mounted https://jellyfin.example.org/ on /mnt/jellyfin; unmount with `fusermount3 -u /mnt/jellyfin` (pid 4242, log: ~/.local/state/jellyfs/jellyfs.log)
+```
+
+**Cache size.** Sizes accept units: `--cache-size 4gb`, `--cache-size 1.5G`, `--block-size 8M`.
+Units are binary (`gb` = GiB). A plain number keeps the old unit (MiB for `--cache-size`, KiB
+for `--block-size`). The process uses about the cache size plus ~30 MiB.
+
+```sh
+jellyfs mount --server … --username alice --cache-size 4gb /mnt/jellyfin
+```
 
 ### Print the tree without mounting (available now)
 
@@ -244,7 +259,7 @@ $ jellyfs tree --server … --username alice --library Movies
 `--depth N` stops N levels below the root. A folder that cannot be listed is shown as
 `<error: …>` and makes the exit code non-zero.
 
-### Running as a systemd user service (planned)
+### Running as a systemd user service
 
 `~/.config/systemd/user/jellyfs.service`:
 
@@ -257,10 +272,10 @@ After=network-online.target
 Environment=JELLYFS_SERVER=https://jellyfin.example.org
 Environment=JELLYFS_USERNAME=alice
 # Either a 0600 file…
-ExecStart=%h/.local/bin/jellyfs mount --foreground --password-file %h/.config/jellyfs.pw %h/media/jellyfin
+ExecStart=%h/.local/bin/jellyfs mount --password-file %h/.config/jellyfs.pw %h/media/jellyfin
 # …or a systemd credential:
 # LoadCredential=jellyfs.pw:%h/.config/jellyfs.pw
-# ExecStart=%h/.local/bin/jellyfs mount --foreground --password-file ${CREDENTIALS_DIRECTORY}/jellyfs.pw %h/media/jellyfin
+# ExecStart=%h/.local/bin/jellyfs mount --password-file ${CREDENTIALS_DIRECTORY}/jellyfs.pw %h/media/jellyfin
 ExecStop=/usr/bin/fusermount3 -u %h/media/jellyfin
 Restart=on-failure
 
@@ -303,13 +318,13 @@ Shared by every command:
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `<MOUNTPOINT>` | required | Existing empty folder |
-| `--foreground` | off | Stay attached to the terminal |
+| `-d`, `--detach` | off | Run in the background once the mount is live (default: foreground) |
 | `--allow-other` | off | Let other users read the mount (needs `user_allow_other`) |
 | `--library <NAME>` | all | Only expose this library, by name or id; repeatable |
 | `--read-endpoint <stream\|download>` | `stream` | `/Videos/{id}/stream?static=true` or `/Items/{id}/Download` |
 | `--metadata-ttl <S>` | `300` | How long a folder listing stays cached |
-| `--block-size <KIB>` | `4096` | Block cache unit |
-| `--cache-size <MIB>` | `512` | Block cache budget |
+| `--block-size <SIZE>` | `4MiB` | Block cache unit, 4 KiB to 64 MiB (`8M`, `1MiB`; plain number = KiB) |
+| `--cache-size <SIZE>` | `512MiB` | Block cache budget in memory (`4gb`, `1.5G`; plain number = MiB) |
 | `--readahead <N>` | `2` | Blocks fetched ahead on sequential reads |
 | `--max-fetches <N>` | `8` | Concurrent downloads |
 
@@ -397,9 +412,11 @@ Tests come in three levels:
   JELLYFS_TEST_PASSWORD_FILE=~/.config/jellyfs.pw \
   cargo test --test real_server -- --ignored --nocapture
   ```
-- **End-to-end tests** (planned, `cargo test --features e2e`, need `/dev/fuse`): a real mount
-  against the fake server, checking `ls -R`, SHA-256 of a file read with `cat`, seeks with `dd`,
-  write attempts failing with `EROFS`, and behaviour with the server down.
+- **End-to-end tests** (`cargo test --features e2e --test e2e`, need `/dev/fuse` and
+  `fusermount3`): the real binary mounted in a temporary folder against the fake server,
+  checking `ls -R`, the SHA-256 of a file read with `cat`, a seek with `dd`, `touch`/`rm`/`echo >`/
+  `mkdir` failing with "Read-only file system", and, with the server stopped, a read failing
+  within `--read-timeout` + 5 s followed by a clean unmount.
 
 To see what jellyfs sends, run with `--log-level debug`. Secrets are never printed, so the output
 is safe to share.
@@ -413,7 +430,7 @@ is safe to share.
 | M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | done |
 | M3 Direct reads | `read` with one `Range` request per call; choose the default read route | done |
 | M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | done |
-| M5 Polish | background mode, end-to-end tests, systemd example | next |
+| M5 Polish | background mode (`--detach`), sizes with units, end-to-end tests, systemd example | done |
 
 Out of scope for V1: writing, transcoding, music, books, photos, playlists, collections, external
 subtitles, playback progress reporting, macOS and Windows, and a persistent disk cache.

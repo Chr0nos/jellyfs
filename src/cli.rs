@@ -85,9 +85,10 @@ pub struct MountArgs {
     /// Existing empty folder to mount on.
     pub mountpoint: PathBuf,
 
-    /// Stay attached to the terminal.
-    #[arg(long)]
-    pub foreground: bool,
+    /// Run in the background: return once the mount is live, log to
+    /// ~/.local/state/jellyfs/jellyfs.log. Default: stay in the foreground.
+    #[arg(short = 'd', long)]
+    pub detach: bool,
 
     /// Allow other users to access the mount (needs `user_allow_other` in /etc/fuse.conf).
     #[arg(long)]
@@ -105,12 +106,12 @@ pub struct MountArgs {
     #[arg(long, default_value_t = 300)]
     pub metadata_ttl: u64,
 
-    /// Block cache unit, in KiB.
-    #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u64).range(4..))]
+    /// Block cache unit, e.g. 4M, 1MiB, 512k (a plain number is in KiB), 4 KiB to 64 MiB.
+    #[arg(long, default_value = "4MiB", value_parser = parse_block_size)]
     pub block_size: u64,
 
-    /// Block cache budget, in MiB.
-    #[arg(long, default_value_t = 512)]
+    /// Block cache budget in memory, e.g. 512M, 4G, 4gb (a plain number is in MiB).
+    #[arg(long, default_value = "512MiB", value_parser = parse_cache_size)]
     pub cache_size: u64,
 
     /// Blocks fetched ahead on sequential reads.
@@ -140,6 +141,74 @@ pub struct TreeArgs {
     /// Only print this library (name or id). Repeatable.
     #[arg(long = "library")]
     pub libraries: Vec<String>,
+}
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// Parse a size such as `4G`, `4gb`, `4 GiB`, `512m`, `64k` or `1048576b` into
+/// bytes. Units are binary whatever the spelling (`gb` = `GiB`, as for memory
+/// sizes); a plain number is in `default_unit` bytes.
+pub fn parse_size(s: &str, default_unit: u64) -> Result<u64, String> {
+    let t = s.trim().to_ascii_lowercase().replace(['_', ' '], "");
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let mult = match unit {
+        "" => default_unit,
+        "b" => 1,
+        "k" | "kb" | "kib" => KIB,
+        "m" | "mb" | "mib" => MIB,
+        "g" | "gb" | "gib" => 1024 * MIB,
+        "t" | "tb" | "tib" => 1024 * 1024 * MIB,
+        _ => return Err(format!("unknown size unit `{unit}` (use k, M, G or T)")),
+    };
+    let value: f64 = num
+        .parse()
+        .map_err(|_| format!("`{s}` is not a size (e.g. 512M, 4G)"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("`{s}` is not a size"));
+    }
+    let bytes = value * mult as f64;
+    if bytes > u64::MAX as f64 {
+        return Err(format!("`{s}` is too large"));
+    }
+    Ok(bytes.round() as u64)
+}
+
+/// `--block-size`: 4 KiB to 64 MiB, plain number in KiB.
+pub fn parse_block_size(s: &str) -> Result<u64, String> {
+    let v = parse_size(s, KIB)?;
+    if !(4 * KIB..=64 * MIB).contains(&v) {
+        return Err("block size must be between 4 KiB and 64 MiB".into());
+    }
+    Ok(v)
+}
+
+/// `--cache-size`: plain number in MiB, at least 1 MiB.
+pub fn parse_cache_size(s: &str) -> Result<u64, String> {
+    let v = parse_size(s, MIB)?;
+    if v < MIB {
+        return Err("cache size must be at least 1 MiB".into());
+    }
+    Ok(v)
+}
+
+/// Bytes as a short human-readable size (`512 MiB`, `4 GiB`, `1.5 GiB`).
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v.fract() == 0.0 {
+        format!("{v:.0} {}", UNITS[u])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
 }
 
 /// Parse the server URL, defaulting to `http://` and dropping a trailing slash
@@ -201,11 +270,11 @@ mod tests {
         assert_eq!(m.common.retries, 3);
         assert_eq!(m.read_endpoint, ReadEndpoint::Stream);
         assert_eq!(m.metadata_ttl, 300);
-        assert_eq!(m.block_size, 4096);
-        assert_eq!(m.cache_size, 512);
+        assert_eq!(m.block_size, 4 * MIB);
+        assert_eq!(m.cache_size, 512 * MIB);
         assert_eq!(m.readahead, 2);
         assert_eq!(m.max_fetches, 8);
-        assert!(!m.foreground && !m.allow_other);
+        assert!(!m.detach && !m.allow_other);
         assert!(m.libraries.is_empty());
     }
 
@@ -259,6 +328,71 @@ mod tests {
         assert!(
             parse(&["jellyfs", "check", "--server", "h"]).is_err()
                 || std::env::var("JELLYFS_USERNAME").is_ok()
+        );
+    }
+
+    #[test]
+    fn sizes() {
+        let g = 1024 * MIB;
+        assert_eq!(parse_size("4gb", MIB), Ok(4 * g));
+        assert_eq!(parse_size("4G", MIB), Ok(4 * g));
+        assert_eq!(parse_size("4 GiB", MIB), Ok(4 * g));
+        assert_eq!(parse_size("1.5g", MIB), Ok(3 * g / 2));
+        assert_eq!(parse_size("512", MIB), Ok(512 * MIB));
+        assert_eq!(parse_size("512m", MIB), Ok(512 * MIB));
+        assert_eq!(parse_size("64k", MIB), Ok(64 * KIB));
+        assert_eq!(parse_size("100b", MIB), Ok(100));
+        assert_eq!(parse_size("4096", KIB), Ok(4 * MIB));
+        assert!(parse_size("4x", MIB).is_err());
+        assert!(parse_size("gb", MIB).is_err());
+        assert!(parse_size("-1g", MIB).is_err());
+        assert_eq!(parse_cache_size("4gb"), Ok(4 * g));
+        assert!(parse_cache_size("100k").is_err());
+        assert_eq!(parse_block_size("4096"), Ok(4 * MIB)); // old meaning: KiB
+        assert_eq!(parse_block_size("1M"), Ok(MIB));
+        assert!(parse_block_size("1k").is_err());
+        assert!(parse_block_size("1g").is_err());
+        assert_eq!(format_size(512 * MIB), "512 MiB");
+        assert_eq!(format_size(4 * g), "4 GiB");
+        assert_eq!(format_size(3 * g / 2), "1.5 GiB");
+    }
+
+    #[test]
+    fn detach_and_sizes_on_command_line() {
+        let cli = parse(&[
+            "jellyfs",
+            "mount",
+            "--server",
+            "h",
+            "--username",
+            "a",
+            "-d",
+            "--cache-size",
+            "4gb",
+            "--block-size",
+            "8M",
+            "/m",
+        ])
+        .unwrap();
+        let Command::Mount(m) = cli.command else {
+            panic!("not mount")
+        };
+        assert!(m.detach);
+        assert_eq!(m.cache_size, 4 * 1024 * MIB);
+        assert_eq!(m.block_size, 8 * MIB);
+        assert!(
+            parse(&[
+                "jellyfs",
+                "mount",
+                "--server",
+                "h",
+                "--username",
+                "a",
+                "--cache-size",
+                "lots",
+                "/m"
+            ])
+            .is_err()
         );
     }
 

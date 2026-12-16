@@ -3,6 +3,11 @@ name = "jellyfs"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# End-to-end tests with a real FUSE mount (need /dev/fuse and fusermount3):
+# cargo test --features e2e
+e2e = []
+
 [dependencies]
 anyhow = "1.0.105"
 bytes = "1.12.2"
