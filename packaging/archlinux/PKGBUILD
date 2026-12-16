@@ -1,0 +1,60 @@
+# Maintainer: Sebastien Nicolet
+#
+# Builds jellyfs from the committed HEAD of the local git repository this
+# PKGBUILD lives in (two levels up). Uncommitted changes are not packaged.
+#
+#   yay -Bi packaging/archlinux        # build and install with yay
+#   cd packaging/archlinux && makepkg -si
+#
+# Once the repository is published, replace the source line with its URL,
+# e.g. source=("$_pkgname::git+https://example.org/you/jellyfs.git").
+
+pkgname=jellyfs-git
+_pkgname=jellyfs
+pkgver=0.1.0.r9.g0ac4a60
+pkgrel=1
+pkgdesc="Mount a Jellyfin library as a read-only FUSE filesystem"
+arch=('x86_64' 'aarch64')
+license=('unknown')
+depends=('fuse3' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'git')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+options=('!lto')
+source=("$_pkgname::git+file://$(realpath "$startdir/../..")")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Unit and fake-server tests only: the e2e tests need /dev/fuse, the
+  # real-server tests are #[ignore]d.
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 target/release/jellyfs "$pkgdir/usr/bin/jellyfs"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$_pkgname/README.md"
+}

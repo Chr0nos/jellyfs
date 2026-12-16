@@ -155,6 +155,15 @@ server returns an error instead of hanging the program that reads.
 
 ## Installation
 
+On Arch Linux, `packaging/archlinux/PKGBUILD` builds the `jellyfs-git` package from the
+committed HEAD of this repository (`/usr/bin/jellyfs`, depends on `fuse3`):
+
+```sh
+yay -Bi packaging/archlinux            # or: cd packaging/archlinux && makepkg -si
+```
+
+Elsewhere, with Cargo:
+
 ```sh
 git clone <repo-url> jellyfs
 cd jellyfs

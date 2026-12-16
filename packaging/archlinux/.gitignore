@@ -1,0 +1,6 @@
+# makepkg working files
+/src/
+/pkg/
+/jellyfs/
+*.pkg.tar*
+*.log
