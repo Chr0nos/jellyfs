@@ -277,11 +277,10 @@ pub fn titled_name(item: &BaseItem) -> String {
     }
 }
 
-/// `Season {IndexNumber:02}`, `Specials` for 0, else `{Name}`.
+/// `S{IndexNumber:02}` (`S00` for specials), else Jellyfin's `{Name}`.
 pub fn season_name(item: &BaseItem) -> String {
     match item.index_number {
-        Some(0) => "Specials".into(),
-        Some(i) if i > 0 => format!("Season {i:02}"),
+        Some(i) if i >= 0 => format!("S{i:02}"),
         _ => item.name.clone(),
     }
 }
@@ -826,8 +825,8 @@ mod tests {
         );
         let e = entries_from_items(&[s1, s0, unknown], None);
         let got = sorted_names(e.clone());
-        assert_eq!(got, ["Saison inconnue", "Season 01", "Specials"]);
-        let season = e.iter().find(|e| e.name == "Season 01").unwrap();
+        assert_eq!(got, ["S00", "S01", "Saison inconnue"]);
+        let season = e.iter().find(|e| e.name == "S01").unwrap();
         assert!(matches!(
             &season.kind,
             EntryKind::Dir(DirKind::Season { index: Some(1), .. })
@@ -914,7 +913,7 @@ mod tests {
         let mut vs = item("vs", ItemKind::Season, "Saison 1");
         vs.location_type = Some(LocationType::Virtual);
         vs.index_number = Some(1);
-        assert_eq!(names(&entries_from_items(&[vs], None)), ["Season 01"]);
+        assert_eq!(names(&entries_from_items(&[vs], None)), ["S01"]);
     }
 
     #[test]
@@ -1043,10 +1042,7 @@ mod tests {
         assert_eq!(got.len(), 3, "{got:?}");
         assert!(got.contains(&"Example Hero (2012)"));
         assert!(!got.iter().any(|n| n.starts_with("Sample Three")));
-        let hero = items
-            .iter()
-            .find(|i| i.name == "Example Hero")
-            .unwrap();
+        let hero = items.iter().find(|i| i.name == "Example Hero").unwrap();
         let files = sorted_names(movie_entries(hero));
         assert_eq!(
             files,
@@ -1066,14 +1062,11 @@ mod tests {
         let e = entries_from_items(&eps, Some(1));
         assert_eq!(
             names(&e),
-            [
-                "S01E01 - Pilot.mkv",
-                "S01E02 - Second Episode.mkv"
-            ]
+            ["S01E01 - Pilot.mkv", "S01E02 - Second Episode.mkv"]
         );
         let seasons = entries_from_items(&fixture("seasons.json"), None);
         assert_eq!(seasons.len(), 6);
-        assert_eq!(seasons[0].name, "Season 01");
+        assert_eq!(seasons[0].name, "S01");
     }
 
     #[test]

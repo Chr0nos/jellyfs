@@ -14,10 +14,10 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 │       └── Alien (1979) - Theatrical.mkv
 ├── Shows/
 │   └── The Expanse (2015)/
-│       ├── Season 01/
-│       │   ├── S01E01 - Dulcinea.mkv
-│       │   └── S01E09-E10 - Critical Mass.mkv
-│       └── Specials/
+│       ├── S00/
+│       └── S01/
+│           ├── S01E01 - Dulcinea.mkv
+│           └── S01E09-E10 - Critical Mass.mkv
 └── Home videos/
 ```
 
@@ -117,7 +117,7 @@ whole mount, including a plain `ls` in another terminal. So:
 | Movie folder | `Name (Year)` |
 | Movie file | `Name (Year).ext`, or `Name (Year) - <version>.ext` with several versions |
 | Series folder | `Name (Year)` |
-| Season folder | `Season 01`, or `Specials` for season 0 |
+| Season folder | `S01` (`S00` for specials), or Jellyfin's season name when it has no number |
 | Episode file | `S01E01 - Title.ext`; multi-episode `S01E09-E10 - Title.ext` |
 | Generic libraries (mixed, home videos) | folders as they are on the server |
 
@@ -253,8 +253,8 @@ $ jellyfs tree --server … --username alice --library Shows --depth 3
 /
 └── Shows/
     └── The Expanse (2015)/
-        ├── Season 01/
-        └── Specials/
+        ├── S00/
+        └── S01/
 $ jellyfs tree --server … --username alice --library Movies
 /
 └── Movies/
