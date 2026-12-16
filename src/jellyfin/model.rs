@@ -49,19 +49,20 @@ pub struct BaseItem {
     pub name: String,
     pub sort_name: Option<String>,
     #[serde(rename = "Type")]
-    pub item_type: Option<String>,
+    pub item_type: Option<ItemKind>,
     #[serde(default)]
     pub is_folder: bool,
-    /// `movies`, `tvshows`, `homevideos`, … ; null for mixed libraries.
-    pub collection_type: Option<String>,
+    /// Null for mixed libraries.
+    pub collection_type: Option<CollectionType>,
     pub production_year: Option<i32>,
     pub index_number: Option<i32>,
     pub index_number_end: Option<i32>,
     pub parent_index_number: Option<i32>,
-    /// `FileSystem`, `Remote`, `Virtual`, `Offline`.
-    pub location_type: Option<String>,
+    pub location_type: Option<LocationType>,
     pub date_created: Option<String>,
     pub path: Option<String>,
+    pub media_type: Option<MediaType>,
+    pub series_name: Option<String>,
     #[serde(default)]
     pub media_sources: Vec<MediaSource>,
 }
@@ -75,8 +76,123 @@ pub struct MediaSource {
     pub path: Option<String>,
     pub container: Option<String>,
     pub size: Option<u64>,
-    /// `File`, `Http`, …
-    pub protocol: Option<String>,
+    pub protocol: Option<MediaProtocol>,
+}
+
+// Enums from docs/openapi.json, limited to the values jellyfs acts on. Any
+// other value (including one a newer server adds) parses as `Other`.
+
+/// `BaseItemKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ItemKind {
+    Movie,
+    /// A TV show (Jellyfin's `Series`).
+    #[serde(rename = "Series")]
+    Show,
+    Season,
+    Episode,
+    Folder,
+    CollectionFolder,
+    Video,
+    // Out of scope in V1 (spec): collections, playlists, music, photos, books.
+    BoxSet,
+    Playlist,
+    PlaylistsFolder,
+    ManualPlaylistsFolder,
+    MusicAlbum,
+    MusicArtist,
+    PhotoAlbum,
+    Audio,
+    AudioBook,
+    Book,
+    Photo,
+    #[serde(other)]
+    Other,
+}
+
+impl ItemKind {
+    /// Kinds the spec keeps out of V1, even when they are folders.
+    pub fn is_out_of_scope(self) -> bool {
+        matches!(
+            self,
+            ItemKind::BoxSet
+                | ItemKind::Playlist
+                | ItemKind::PlaylistsFolder
+                | ItemKind::ManualPlaylistsFolder
+                | ItemKind::MusicAlbum
+                | ItemKind::MusicArtist
+                | ItemKind::PhotoAlbum
+                | ItemKind::Audio
+                | ItemKind::AudioBook
+                | ItemKind::Book
+                | ItemKind::Photo
+        )
+    }
+
+    /// The value to send in `includeItemTypes`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Movie => "Movie",
+            ItemKind::Show => "Series",
+            ItemKind::Season => "Season",
+            ItemKind::Episode => "Episode",
+            ItemKind::Folder => "Folder",
+            ItemKind::CollectionFolder => "CollectionFolder",
+            ItemKind::Video => "Video",
+            ItemKind::BoxSet => "BoxSet",
+            ItemKind::Playlist => "Playlist",
+            ItemKind::PlaylistsFolder => "PlaylistsFolder",
+            ItemKind::ManualPlaylistsFolder => "ManualPlaylistsFolder",
+            ItemKind::MusicAlbum => "MusicAlbum",
+            ItemKind::MusicArtist => "MusicArtist",
+            ItemKind::PhotoAlbum => "PhotoAlbum",
+            ItemKind::Audio => "Audio",
+            ItemKind::AudioBook => "AudioBook",
+            ItemKind::Book => "Book",
+            ItemKind::Photo => "Photo",
+            ItemKind::Other => "",
+        }
+    }
+}
+
+/// `CollectionType` of a library (`UserViews`). Mixed libraries have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CollectionType {
+    Movies,
+    TvShows,
+    HomeVideos,
+    Folders,
+    Unknown,
+    #[serde(other)]
+    Other,
+}
+
+/// `LocationType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum LocationType {
+    FileSystem,
+    Remote,
+    Virtual,
+    Offline,
+    #[serde(other)]
+    Other,
+}
+
+/// `MediaProtocol` of a media source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum MediaProtocol {
+    File,
+    #[serde(other)]
+    Other,
+}
+
+/// `MediaType` of an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum MediaType {
+    Video,
+    #[serde(other)]
+    Other,
 }
 
 /// Major version of a `Version` string such as `12.4.0`.
@@ -93,6 +209,50 @@ mod tests {
         assert_eq!(major_version("12.4.0"), Some(12));
         assert_eq!(major_version("10.11.5"), Some(10));
         assert_eq!(major_version("garbage"), None);
+    }
+
+    #[test]
+    fn enums_parse_known_and_unknown_values() {
+        let json = r#"[
+            {"Id":"1","Type":"Movie","LocationType":"Virtual","MediaType":"Video","CollectionType":"tvshows",
+             "MediaSources":[{"Protocol":"File"},{"Protocol":"Http"}]},
+            {"Id":"2","Type":"SomeFutureKind","LocationType":"Elsewhere","MediaType":"Hologram","CollectionType":"music"},
+            {"Id":"3"}
+        ]"#;
+        let items: Vec<BaseItem> = serde_json::from_str(json).unwrap();
+        assert_eq!(items[0].item_type, Some(ItemKind::Movie));
+        assert_eq!(items[0].location_type, Some(LocationType::Virtual));
+        assert_eq!(items[0].media_type, Some(MediaType::Video));
+        assert_eq!(items[0].collection_type, Some(CollectionType::TvShows));
+        assert_eq!(
+            items[0].media_sources[0].protocol,
+            Some(MediaProtocol::File)
+        );
+        assert_eq!(
+            items[0].media_sources[1].protocol,
+            Some(MediaProtocol::Other)
+        );
+        assert_eq!(items[1].item_type, Some(ItemKind::Other));
+        assert_eq!(items[1].location_type, Some(LocationType::Other));
+        assert_eq!(items[1].media_type, Some(MediaType::Other));
+        assert_eq!(items[1].collection_type, Some(CollectionType::Other));
+        assert_eq!(items[2].item_type, None);
+    }
+
+    #[test]
+    fn item_kind_round_trip() {
+        for k in [
+            ItemKind::Movie,
+            ItemKind::Show,
+            ItemKind::Season,
+            ItemKind::Episode,
+            ItemKind::Folder,
+            ItemKind::CollectionFolder,
+            ItemKind::Video,
+        ] {
+            let parsed: ItemKind = serde_json::from_value(k.as_str().into()).unwrap();
+            assert_eq!(parsed, k);
+        }
     }
 
     #[test]

@@ -22,9 +22,9 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 ```
 
 > **Status: work in progress.** The project is built milestone by milestone (see
-> [Roadmap](#roadmap)). Today only **M0** is done: argument parsing, password handling, logging
-> and `jellyfs check`. `tree` and `mount` print "not implemented yet". This README describes the
-> target design and marks which parts already exist.
+> [Roadmap](#roadmap)). Today **M0 and M1** are done: argument parsing, password handling,
+> logging, `jellyfs check` and `jellyfs tree`. `mount` prints "not implemented yet". This README
+> describes the target design and marks which parts already exist.
 
 ## Contents
 
@@ -126,8 +126,12 @@ whole mount, including a plain `ls` in another terminal. So:
 folder get ` (2)`, ` (3)`… before the extension. Inodes are stable hashes of the Jellyfin ids,
 so a file keeps the same inode across mounts.
 
-Skipped: missing (virtual) episodes and remote or `.strm` sources. Music, books, photos,
-playlists and collections are not exposed in V1.
+Mixed libraries are shown by item type: movies as movie folders, series with the TV naming,
+plain folders as they are, other videos as `{Name}.{ext}`.
+
+Skipped: missing (virtual) episodes and remote or `.strm` sources. Virtual *seasons* are kept,
+because Jellyfin creates them for real episodes stored outside a season folder. Music, books,
+photos, playlists and collections are not exposed in V1.
 
 ### Errors
 
@@ -213,11 +217,30 @@ Without `--foreground`, `mount` asks for the password, logs in, then forks to th
 returns once the mount is live. Background logs go to `~/.local/state/jellyfs/jellyfs.log`.
 In the foreground, `Ctrl-C` (or `SIGTERM`) logs out and unmounts cleanly.
 
-### Print the tree without mounting (planned, milestone M1)
+### Print the tree without mounting (available now)
 
-```sh
-jellyfs tree --server … --username alice --library Shows --depth 2
+`tree` shows exactly the names and sizes the mount will expose, which makes it the tool for
+debugging naming. It loads up to 8 folders at a time.
+
 ```
+$ jellyfs tree --server … --username alice --library Shows --depth 3
+/
+└── Shows/
+    └── The Expanse (2015)/
+        ├── Season 01/
+        └── Specials/
+$ jellyfs tree --server … --username alice --library Movies
+/
+└── Movies/
+    └── Alien (1979)/
+        ├── Alien (1979) - Director's Cut.mkv  [24.1 GiB]
+        └── Alien (1979) - Theatrical.mkv  [21.9 GiB]
+
+2 folders, 2 files, 46.0 GiB
+```
+
+`--depth N` stops N levels below the root. A folder that cannot be listed is shown as
+`<error: …>` and makes the exit code non-zero.
 
 ### Running as a systemd user service (planned)
 
@@ -311,15 +334,18 @@ jellyfs/
 │   ├── state.rs            # state directory, stable device id, hostname
 │   ├── jellyfin/
 │   │   ├── mod.rs
-│   │   ├── client.rs       # auth header, login/logout, retries, re-login on 401, errno mapping
+│   │   ├── client.rs       # auth, retries, re-login on 401, paginated /Items, size probe
 │   │   └── model.rs        # serde structs: trimmed BaseItemDto, MediaSourceInfo, SystemInfo
-│   ├── tree.rs             # (M1) Jellyfin items → named nodes and stable inodes
+│   ├── tree.rs             # Jellyfin items → named nodes, sanitizing, collisions, inodes
 │   ├── meta_cache.rs       # (M2) directory listings with TTL and request dedup
 │   ├── block_cache.rs      # (M4) data blocks, LRU, in-flight sharing, read-ahead
 │   └── fs.rs               # (M2) impl fuser::Filesystem
+├── examples/
+│   └── api_dump.rs         # dev tool: log in and print the raw JSON of one GET
 └── tests/
-    ├── fixtures/           # (M1) sample JSON responses from Jellyfin
-    └── integration.rs      # fake Jellyfin server (wiremock): auth flow, errors
+    ├── fixtures/           # JSON trimmed from real Jellyfin 12.4 responses
+    ├── integration.rs      # fake Jellyfin server (wiremock): auth, pagination, retries, probe
+    └── real_server.rs      # ignored by default: library queries against a real server
 ```
 
 Files marked with a milestone do not exist yet.
@@ -359,8 +385,16 @@ Tests come in three levels:
   header format, secrets absent from `Debug` output; later naming, inodes, block math and
   read-ahead detection.
 - **Integration tests** (`tests/integration.rs`, wiremock fake server): login, wrong password,
-  old server refused, non-Jellyfin URL, unreachable server; later pagination, retries, re-auth
-  and `Range` handling on a generated 50 MiB file.
+  old server refused, non-Jellyfin URL, unreachable server, pagination, retries on `503`, no
+  retry on `404`, re-login on `401`, size probe; later `Range` reads on a generated 50 MiB file.
+- **Real-server tests** (`tests/real_server.rs`, ignored by default): check that the movie and
+  series library queries return the same items as an unfiltered recursive listing:
+
+  ```sh
+  JELLYFS_TEST_SERVER=https://jellyfin.example.org JELLYFS_TEST_USERNAME=alice \
+  JELLYFS_TEST_PASSWORD_FILE=~/.config/jellyfs.pw \
+  cargo test --test real_server -- --ignored --nocapture
+  ```
 - **End-to-end tests** (planned, `cargo test --features e2e`, need `/dev/fuse`): a real mount
   against the fake server, checking `ls -R`, SHA-256 of a file read with `cat`, seeks with `dd`,
   write attempts failing with `EROFS`, and behaviour with the server down.
@@ -373,8 +407,8 @@ is safe to share.
 | Milestone | Content | Status |
 | --- | --- | --- |
 | M0 Foundation | CLI, password input, logging, OpenAPI copy, `jellyfs check` | done |
-| M1 Client and model | pagination, item queries, tree building and naming, `jellyfs tree` | next |
-| M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | |
+| M1 Client and model | pagination, item queries, tree building and naming, `jellyfs tree` | done |
+| M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | next |
 | M3 Direct reads | `read` with one `Range` request per call; choose the default read route | |
 | M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | |
 | M5 Polish | deadlines, signals, background mode, end-to-end tests, systemd example | |

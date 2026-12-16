@@ -117,7 +117,10 @@ async fn login_views_logout() {
     assert_eq!(c.user_id().as_deref(), Some(USER_ID));
     let views = c.user_views().await.unwrap();
     assert_eq!(views.len(), 2);
-    assert_eq!(views[0].collection_type.as_deref(), Some("movies"));
+    assert_eq!(
+        views[0].collection_type,
+        Some(jellyfs::jellyfin::model::CollectionType::Movies)
+    );
     assert!(views[1].collection_type.is_none());
     c.logout().await.unwrap();
     assert!(c.user_id().is_none());
@@ -196,4 +199,353 @@ async fn header_matcher_sanity() {
         .mount(&server)
         .await;
     client(&server, "any").login().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// M1: items, pagination, retries, re-login, size probe
+
+async fn logged_in(server: &MockServer, page_size: u32) -> JellyfinClient {
+    mount_login(server).await;
+    let c = client(server, "good").with_page_size(page_size);
+    c.login().await.unwrap();
+    c
+}
+
+fn page(items: &[serde_json::Value], start: usize, size: usize, total: usize) -> ResponseTemplate {
+    let slice: Vec<_> = items.iter().skip(start).take(size).cloned().collect();
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "Items": slice, "TotalRecordCount": total, "StartIndex": start
+    }))
+}
+
+fn movie(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "Id": format!("m{i}"), "Name": format!("Movie {i}"), "Type": "Movie", "IsFolder": false,
+        "ProductionYear": 2000 + i, "LocationType": "FileSystem", "MediaType": "Video",
+        "MediaSources": [{"Id": format!("s{i}"), "Protocol": "File", "Path": format!("/m/{i}.mkv"), "Size": 1000 + i}]
+    })
+}
+
+#[tokio::test]
+async fn pagination_follows_total() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 2).await;
+    let all: Vec<_> = (0..5).map(movie).collect();
+    for start in [0usize, 2, 4] {
+        Mock::given(method("GET"))
+            .and(path("/Items"))
+            .and(query_param("startIndex", start.to_string()))
+            .and(query_param("limit", "2"))
+            .and(query_param("parentId", "lib"))
+            .and(query_param("userId", USER_ID))
+            .and(query_param("recursive", "true"))
+            .and(query_param("includeItemTypes", "Movie"))
+            .and(query_param("enableImages", "false"))
+            .and(query_param("enableUserData", "false"))
+            .and(query_param("sortBy", "SortName"))
+            .and(query_param(
+                "fields",
+                "MediaSources,Path,DateCreated,SortName",
+            ))
+            .and(AuthHeader { with_token: true })
+            .respond_with(page(&all, start, 2, 5))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let items = c
+        .items("lib", Some(jellyfs::jellyfin::model::ItemKind::Movie))
+        .await
+        .unwrap();
+    let ids: Vec<_> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["m0", "m1", "m2", "m3", "m4"]);
+}
+
+#[tokio::test]
+async fn no_recursive_without_types() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(|req: &Request| {
+            let q = req.url.query().unwrap_or("");
+            !q.contains("recursive") && !q.contains("includeItemTypes")
+        })
+        .respond_with(page(&[], 0, 0, 0))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(c.items("folder", None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retries_on_503() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .expect(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(page(&[], 0, 0, 0))
+        .expect(1)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    assert!(c.user_views().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn gives_up_after_retries() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(3) // 1 + retries (2)
+        .mount(&server)
+        .await;
+    let err = c.user_views().await.unwrap_err();
+    assert_eq!(err.errno(), libc::EIO, "{err}");
+}
+
+#[tokio::test]
+async fn no_retry_on_404() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = c.items("gone", None).await.unwrap_err();
+    assert_eq!(err.errno(), libc::ENOENT, "{err}");
+}
+
+#[tokio::test]
+async fn relogin_on_401_then_replay() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(page(&[], 0, 0, 0))
+        .expect(1)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    c.user_views().await.unwrap();
+    let logins = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/Users/AuthenticateByName")
+        .count();
+    assert_eq!(logins, 2);
+}
+
+#[tokio::test]
+async fn persistent_401_is_eacces() {
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let err = c.user_views().await.unwrap_err();
+    assert_eq!(err.errno(), libc::EACCES, "{err}");
+}
+
+#[tokio::test]
+async fn missing_size_is_probed_or_dropped() {
+    use jellyfs::tree::{DirKind, EntryKind, load_children};
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    let mut a = movie(1);
+    a["MediaSources"][0].as_object_mut().unwrap().remove("Size");
+    let mut b = movie(2);
+    b["MediaSources"][0].as_object_mut().unwrap().remove("Size");
+    let ep = |m: &serde_json::Value, n: i64| {
+        let mut e = m.clone();
+        e["Type"] = "Episode".into();
+        e["ParentIndexNumber"] = 1.into();
+        e["IndexNumber"] = n.into();
+        e
+    };
+    let items = vec![ep(&a, 1), ep(&b, 2)];
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .respond_with(page(&items, 0, 10, 2))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/m1/stream"))
+        .and(query_param("static", "true"))
+        .and(query_param("mediaSourceId", "s1"))
+        .and(header("range", "bytes=0-0"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-0/123456")
+                .set_body_bytes(vec![0u8]),
+        )
+        .mount(&server)
+        .await;
+    // Range ignored: 200 instead of 206 → the file is dropped.
+    Mock::given(method("GET"))
+        .and(path("/Videos/m2/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 16]))
+        .mount(&server)
+        .await;
+    let dir = DirKind::Season {
+        id: "season".into(),
+        index: Some(1),
+    };
+    let entries = load_children(&c, &dir, &[]).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "S01E01 - Movie 1.mkv");
+    assert!(matches!(&entries[0].kind, EntryKind::File(f) if f.size == 123456));
+}
+
+#[tokio::test]
+async fn movie_folder_probes_missing_sizes() {
+    use jellyfs::jellyfin::model::BaseItem;
+    use jellyfs::tree::{DirKind, EntryKind, load_children};
+    use std::sync::Arc;
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    let item: BaseItem = serde_json::from_value(serde_json::json!({
+        "Id": "m1", "Name": "Alien", "Type": "Movie", "ProductionYear": 1979,
+        "LocationType": "FileSystem", "MediaType": "Video",
+        "MediaSources": [
+            {"Id": "ok", "Name": "Director's Cut", "Protocol": "File", "Path": "/m/a1.mkv"},
+            {"Id": "bad", "Name": "Theatrical", "Protocol": "File", "Path": "/m/a2.mkv"},
+            {"Id": "known", "Name": "4K", "Protocol": "File", "Path": "/m/a3.mkv", "Size": 7}
+        ]
+    }))
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/Videos/m1/stream"))
+        .and(query_param("mediaSourceId", "ok"))
+        .and(header("range", "bytes=0-0"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-0/4242")
+                .set_body_bytes(vec![0u8]),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Videos/m1/stream"))
+        .and(query_param("mediaSourceId", "bad"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let dir = DirKind::Movie {
+        item: Arc::new(item),
+    };
+    let entries = load_children(&c, &dir, &[]).await.unwrap();
+    let got: Vec<_> = entries
+        .iter()
+        .map(|e| match &e.kind {
+            EntryKind::File(f) => (e.name.as_str(), f.size),
+            EntryKind::Dir(_) => panic!("dir"),
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Alien (1979) - 4K.mkv", 7),
+            ("Alien (1979) - Director's Cut.mkv", 4242),
+        ]
+    );
+    // No probe for a source whose size is known.
+    let probes_known = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.query().unwrap_or("").contains("mediaSourceId=known"))
+        .count();
+    assert_eq!(probes_known, 0);
+}
+
+#[tokio::test]
+async fn concurrent_401s_relogin_once() {
+    let server = MockServer::start().await;
+    let new_token = "tok-new";
+    // First login → TOKEN, any later login → new_token.
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "AccessToken": TOKEN, "User": {"Id": USER_ID}
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "AccessToken": new_token, "User": {"Id": USER_ID}
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .and(|req: &Request| {
+            req.headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("tok-new"))
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"Items": [], "TotalRecordCount": 0}))
+                .set_delay(Duration::from_millis(20)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(50)))
+        .mount(&server)
+        .await;
+    let c = client(&server, "good");
+    c.login().await.unwrap();
+    let results = futures::future::join_all((0..8).map(|_| c.user_views())).await;
+    assert!(
+        results.iter().all(|r| r.is_ok()),
+        "{:?}",
+        results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    );
+    let logins = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/Users/AuthenticateByName")
+        .count();
+    assert_eq!(logins, 2, "one initial login + one single-flight re-login");
 }

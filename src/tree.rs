@@ -1,0 +1,1070 @@
+//! Jellyfin items → named nodes and stable inodes.
+//!
+//! The naming part is pure (no network) and unit-tested; [`load_children`]
+//! fetches a folder's items and turns them into ordered [`Entry`]s.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use tracing::warn;
+use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
+
+use crate::jellyfin::model::{
+    BaseItem, CollectionType, ItemKind, LocationType, MediaProtocol, MediaSource, MediaType,
+};
+use crate::jellyfin::{ApiError, JellyfinClient};
+
+pub const ROOT_INO: u64 = 1;
+/// Maximum length of a file name, in bytes.
+pub const NAME_MAX: usize = 255;
+
+// ---------------------------------------------------------------------------
+// Node model
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryKind {
+    Movies,
+    TvShows,
+    /// `mixed` (null `CollectionType`), `homevideos`, `folders`: browsed by parent.
+    Generic,
+}
+
+impl LibraryKind {
+    /// `None` for library types out of scope in V1 (music, books, photos, …).
+    pub fn from_collection_type(ct: Option<CollectionType>) -> Option<Self> {
+        match ct {
+            Some(CollectionType::Movies) => Some(Self::Movies),
+            Some(CollectionType::TvShows) => Some(Self::TvShows),
+            None
+            | Some(
+                CollectionType::HomeVideos | CollectionType::Folders | CollectionType::Unknown,
+            ) => Some(Self::Generic),
+            Some(CollectionType::Other) => None,
+        }
+    }
+}
+
+/// How a folder's children are obtained.
+#[derive(Debug, Clone)]
+pub enum DirKind {
+    /// One folder per library.
+    Root,
+    Library {
+        id: String,
+        kind: LibraryKind,
+    },
+    /// A movie: its files come from the item's media sources, no request.
+    Movie {
+        item: Arc<BaseItem>,
+    },
+    Show {
+        id: String,
+    },
+    Season {
+        id: String,
+        index: Option<i32>,
+    },
+    /// Generic folder, children by `parentId`.
+    Folder {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub item_id: String,
+    pub media_source_id: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum EntryKind {
+    Dir(DirKind),
+    File(FileInfo),
+}
+
+/// One child of a folder, with its final (sanitized, unique) name.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    /// Inode key: the item id for a folder, `item_id:media_source_id` for a file.
+    pub key: String,
+    pub kind: EntryKind,
+    pub mtime: Option<SystemTime>,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, EntryKind::Dir(_))
+    }
+
+    pub fn size(&self) -> u64 {
+        match &self.kind {
+            EntryKind::File(f) => f.size,
+            EntryKind::Dir(_) => 0,
+        }
+    }
+}
+
+/// A child before naming is finalized: the name is split in stem and
+/// extension so collisions and truncation can keep the extension.
+#[derive(Debug, Clone)]
+struct Candidate {
+    stem: String,
+    ext: Option<String>,
+    sort_name: String,
+    id: String,
+    key: String,
+    kind: CandidateKind,
+    mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+enum CandidateKind {
+    Dir(DirKind),
+    /// `size: None` must be probed (or dropped) before finalizing.
+    File {
+        item_id: String,
+        media_source_id: String,
+        size: Option<u64>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Sanitizing
+
+/// Replace `/` with `∕` (U+2215), drop NUL and control characters, trim
+/// spaces and dots at both ends. Never returns `""`, `.` or `..`.
+pub fn sanitize(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '/' { '\u{2215}' } else { c })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "_".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// A usable extension: 1 to 10 ASCII alphanumeric characters.
+fn valid_ext(e: &str) -> Option<String> {
+    let e = e.trim();
+    (!e.is_empty() && e.len() <= 10 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| e.to_string())
+}
+
+/// Extension of `MediaSource.Path`, else the first element of `Container`.
+pub fn source_ext(ms: &MediaSource) -> Option<String> {
+    let from_path = ms.path.as_deref().and_then(|p| {
+        let file = p.rsplit(['/', '\\']).next()?;
+        let (stem, ext) = file.rsplit_once('.')?;
+        if stem.is_empty() {
+            None
+        } else {
+            valid_ext(ext)
+        }
+    });
+    from_path.or_else(|| {
+        ms.container
+            .as_deref()
+            .and_then(|c| c.split(',').next())
+            .and_then(valid_ext)
+    })
+}
+
+/// Truncate to at most `max` bytes without splitting a character.
+fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// `stem[ (n)][.ext]`, truncated to [`NAME_MAX`] bytes by shortening the stem.
+pub fn build_name(stem: &str, ext: Option<&str>, n: usize) -> String {
+    let suffix = if n > 1 {
+        format!(" ({n})")
+    } else {
+        String::new()
+    };
+    let ext_part = ext.map(|e| format!(".{e}")).unwrap_or_default();
+    let budget = NAME_MAX.saturating_sub(suffix.len() + ext_part.len());
+    let mut stem = truncate_bytes(stem, budget)
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if stem.is_empty() {
+        stem.push('_');
+    }
+    format!("{stem}{suffix}{ext_part}")
+}
+
+/// Sort candidates by (`SortName`, `Id`), then give each a unique name,
+/// appending ` (2)`, ` (3)`… before the extension on collisions.
+fn finalize(mut cands: Vec<Candidate>) -> Vec<Entry> {
+    cands.sort_by(|a, b| {
+        (a.sort_name.as_str(), a.id.as_str(), a.key.as_str()).cmp(&(
+            b.sort_name.as_str(),
+            b.id.as_str(),
+            b.key.as_str(),
+        ))
+    });
+    let mut used: HashSet<String> = HashSet::with_capacity(cands.len());
+    let mut out = Vec::with_capacity(cands.len());
+    for c in cands {
+        let stem = sanitize(&c.stem);
+        let mut n = 1;
+        let mut name = build_name(&stem, c.ext.as_deref(), n);
+        while used.contains(&name) {
+            n += 1;
+            name = build_name(&stem, c.ext.as_deref(), n);
+        }
+        used.insert(name.clone());
+        let kind = match c.kind {
+            CandidateKind::Dir(d) => EntryKind::Dir(d),
+            CandidateKind::File {
+                item_id,
+                media_source_id,
+                size,
+            } => EntryKind::File(FileInfo {
+                item_id,
+                media_source_id,
+                size: size.unwrap_or(0),
+            }),
+        };
+        out.push(Entry {
+            name,
+            key: c.key,
+            kind,
+            mtime: c.mtime,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Items → candidates
+
+fn parse_date(s: Option<&str>) -> Option<SystemTime> {
+    humantime::parse_rfc3339_weak(s?).ok()
+}
+
+fn sort_name(item: &BaseItem) -> String {
+    item.sort_name
+        .clone()
+        .unwrap_or_else(|| item.name.to_lowercase())
+}
+
+fn is_virtual(item: &BaseItem) -> bool {
+    item.location_type == Some(LocationType::Virtual)
+}
+
+/// `{Name} ({ProductionYear})`, or `{Name}`.
+pub fn titled_name(item: &BaseItem) -> String {
+    match item.production_year {
+        Some(y) => format!("{} ({y})", item.name),
+        None => item.name.clone(),
+    }
+}
+
+/// `Season {IndexNumber:02}`, `Specials` for 0, else `{Name}`.
+pub fn season_name(item: &BaseItem) -> String {
+    match item.index_number {
+        Some(0) => "Specials".into(),
+        Some(i) if i > 0 => format!("Season {i:02}"),
+        _ => item.name.clone(),
+    }
+}
+
+/// `S01E02 - Name`, `S01E09-E10 - Name`, or `Name` when numbers are missing.
+/// `season_index` is used when the episode has no `ParentIndexNumber`.
+pub fn episode_stem(item: &BaseItem, season_index: Option<i32>) -> String {
+    let season = item.parent_index_number.or(season_index);
+    match (season, item.index_number) {
+        (Some(s), Some(e)) if s >= 0 && e >= 0 => {
+            let mut code = format!("S{s:02}E{e:02}");
+            if let Some(end) = item.index_number_end.filter(|&end| end > e) {
+                code.push_str(&format!("-E{end:02}"));
+            }
+            format!("{code} - {}", item.name)
+        }
+        _ => item.name.clone(),
+    }
+}
+
+/// Usable sources of an item: protocol `File`, with an id.
+fn usable_sources(item: &BaseItem) -> Vec<&MediaSource> {
+    item.media_sources
+        .iter()
+        .filter(|ms| ms.protocol == Some(MediaProtocol::File) && ms.id.is_some())
+        .collect()
+}
+
+/// One file candidate per usable source. With one source the stem is `base`;
+/// with several, `base - {MediaSource.Name}` (fallback `base - v{n}`).
+fn file_candidates(item: &BaseItem, base: &str) -> Vec<Candidate> {
+    let sources = usable_sources(item);
+    let several = sources.len() > 1;
+    let mtime = parse_date(item.date_created.as_deref());
+    sources
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, ms)| {
+            let ms_id = ms.id.clone()?;
+            let stem = if several {
+                match ms.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(n) => format!("{base} - {n}"),
+                    None => format!("{base} - v{}", i + 1),
+                }
+            } else {
+                base.to_string()
+            };
+            Some(Candidate {
+                stem,
+                ext: source_ext(ms),
+                sort_name: sort_name(item),
+                id: item.id.clone(),
+                key: format!("{}:{ms_id}", item.id),
+                kind: CandidateKind::File {
+                    item_id: item.id.clone(),
+                    media_source_id: ms_id,
+                    size: ms.size,
+                },
+                mtime,
+            })
+        })
+        .collect()
+}
+
+fn dir_candidate(item: &BaseItem, stem: String, kind: DirKind) -> Candidate {
+    Candidate {
+        stem,
+        ext: None,
+        sort_name: sort_name(item),
+        id: item.id.clone(),
+        key: item.id.clone(),
+        kind: CandidateKind::Dir(kind),
+        mtime: parse_date(item.date_created.as_deref()),
+    }
+}
+
+/// Candidates for one item listed in a folder. Missing (virtual) items that
+/// would be files are skipped; virtual *seasons* are kept, since Jellyfin
+/// creates them for real episodes that sit outside a season folder.
+fn item_candidates(item: &BaseItem, season_index: Option<i32>) -> Vec<Candidate> {
+    match item.item_type.unwrap_or(ItemKind::Other) {
+        ItemKind::Movie => {
+            if is_virtual(item) || usable_sources(item).is_empty() {
+                return Vec::new();
+            }
+            vec![dir_candidate(
+                item,
+                titled_name(item),
+                DirKind::Movie {
+                    item: Arc::new(item.clone()),
+                },
+            )]
+        }
+        ItemKind::Show => vec![dir_candidate(
+            item,
+            titled_name(item),
+            DirKind::Show {
+                id: item.id.clone(),
+            },
+        )],
+        ItemKind::Season => vec![dir_candidate(
+            item,
+            season_name(item),
+            DirKind::Season {
+                id: item.id.clone(),
+                index: item.index_number,
+            },
+        )],
+        ItemKind::Episode if !is_virtual(item) => {
+            file_candidates(item, &episode_stem(item, season_index))
+        }
+        ItemKind::Folder | ItemKind::CollectionFolder => vec![dir_candidate(
+            item,
+            item.name.clone(),
+            DirKind::Folder {
+                id: item.id.clone(),
+            },
+        )],
+        // Music, books, photos, playlists, box sets: out of scope in V1.
+        k if k.is_out_of_scope() => Vec::new(),
+        // Any other folder kind (AggregateFolder, kinds added by newer servers…)
+        // is browsed as-is rather than hidden with its contents.
+        _ if item.is_folder => vec![dir_candidate(
+            item,
+            item.name.clone(),
+            DirKind::Folder {
+                id: item.id.clone(),
+            },
+        )],
+        _ if !is_virtual(item) && item.media_type == Some(MediaType::Video) => {
+            file_candidates(item, &item.name)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Entries of a movie folder (files from its media sources). Pure: a source
+/// without `Size` gets size 0 here; [`load_children`] probes it instead.
+pub fn movie_entries(item: &BaseItem) -> Vec<Entry> {
+    finalize(file_candidates(item, &titled_name(item)))
+}
+
+/// Root entries: one folder per supported library, optionally filtered by
+/// name (case-insensitive) or id.
+pub fn library_entries(views: &[BaseItem], filter: &[String]) -> Vec<Entry> {
+    let cands = views
+        .iter()
+        .filter(|v| {
+            filter.is_empty()
+                || filter
+                    .iter()
+                    .any(|f| f == &v.id || f.to_lowercase() == v.name.to_lowercase())
+        })
+        .filter_map(|v| {
+            let kind = LibraryKind::from_collection_type(v.collection_type)?;
+            Some(Candidate {
+                stem: v.name.clone(),
+                ext: None,
+                sort_name: v.name.to_lowercase(),
+                id: v.id.clone(),
+                key: v.id.clone(),
+                kind: CandidateKind::Dir(DirKind::Library {
+                    id: v.id.clone(),
+                    kind,
+                }),
+                mtime: parse_date(v.date_created.as_deref()),
+            })
+        })
+        .collect();
+    finalize(cands)
+}
+
+/// Entries for items listed under a folder (pure; sizes must be known).
+pub fn entries_from_items(items: &[BaseItem], season_index: Option<i32>) -> Vec<Entry> {
+    let cands = items
+        .iter()
+        .flat_map(|i| item_candidates(i, season_index))
+        .collect();
+    finalize(cands)
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+/// Fetch and name the children of `dir`. `library_filter` applies to the root.
+pub async fn load_children(
+    client: &JellyfinClient,
+    dir: &DirKind,
+    library_filter: &[String],
+) -> Result<Vec<Entry>, ApiError> {
+    let (items, season_index) = match dir {
+        DirKind::Root => {
+            let views = client.user_views().await?;
+            return Ok(library_entries(&views, library_filter));
+        }
+        DirKind::Movie { item } => {
+            let mut cands = file_candidates(item, &titled_name(item));
+            probe_missing_sizes(client, &mut cands).await;
+            return Ok(finalize(cands));
+        }
+        DirKind::Library {
+            id,
+            kind: LibraryKind::Movies,
+        } => (client.items(id, Some(ItemKind::Movie)).await?, None),
+        DirKind::Library {
+            id,
+            kind: LibraryKind::TvShows,
+        } => (client.items(id, Some(ItemKind::Show)).await?, None),
+        DirKind::Library {
+            id,
+            kind: LibraryKind::Generic,
+        }
+        | DirKind::Show { id }
+        | DirKind::Folder { id } => (client.items(id, None).await?, None),
+        DirKind::Season { id, index } => (client.items(id, None).await?, *index),
+    };
+    let mut cands: Vec<Candidate> = items
+        .iter()
+        .flat_map(|i| item_candidates(i, season_index))
+        .collect();
+    probe_missing_sizes(client, &mut cands).await;
+    Ok(finalize(cands))
+}
+
+/// For files without `Size`, ask the server with `Range: bytes=0-0`; drop the
+/// file (with a warning) if that fails.
+async fn probe_missing_sizes(client: &JellyfinClient, cands: &mut Vec<Candidate>) {
+    let mut failed: HashSet<String> = HashSet::new();
+    for c in cands.iter_mut() {
+        if let CandidateKind::File {
+            item_id,
+            media_source_id,
+            size: size @ None,
+        } = &mut c.kind
+        {
+            match client.probe_size(item_id, media_source_id).await {
+                Ok(s) => *size = Some(s),
+                Err(e) => {
+                    warn!(
+                        item_id,
+                        media_source_id,
+                        error = e.chain(),
+                        "no size, skipping file"
+                    );
+                    failed.insert(c.key.clone());
+                }
+            }
+        }
+    }
+    cands.retain(|c| !failed.contains(&c.key));
+}
+
+// ---------------------------------------------------------------------------
+// Inodes
+
+/// Stable inode for a key and salt; never 0 or 1 (reserved).
+pub fn hash_key(key: &str, salt: u64) -> u64 {
+    let h = if salt == 0 {
+        xxh3_64(key.as_bytes())
+    } else {
+        xxh3_64_with_seed(key.as_bytes(), salt)
+    };
+    remap_reserved(h)
+}
+
+/// Inodes 0 (invalid) and 1 (root) are never handed out for a key.
+pub fn remap_reserved(h: u64) -> u64 {
+    if h <= ROOT_INO { h + 2 } else { h }
+}
+
+/// Inode ↔ key table. Inodes are hashes of the key, so they are the same
+/// across mounts; a collision is resolved by rehashing with a salt.
+#[derive(Debug)]
+pub struct InodeTable {
+    by_ino: HashMap<u64, String>,
+    by_key: HashMap<String, u64>,
+}
+
+impl Default for InodeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InodeTable {
+    pub fn new() -> Self {
+        let mut t = Self {
+            by_ino: HashMap::new(),
+            by_key: HashMap::new(),
+        };
+        t.by_ino.insert(ROOT_INO, String::new());
+        t.by_key.insert(String::new(), ROOT_INO);
+        t
+    }
+
+    /// Inode for `key`, allocating it on first use.
+    pub fn assign(&mut self, key: &str) -> u64 {
+        self.assign_with(key, hash_key)
+    }
+
+    fn assign_with(&mut self, key: &str, hash: impl Fn(&str, u64) -> u64) -> u64 {
+        if let Some(&ino) = self.by_key.get(key) {
+            return ino;
+        }
+        let mut salt = 0;
+        loop {
+            let ino = hash(key, salt);
+            match self.by_ino.get(&ino) {
+                None => {
+                    self.by_ino.insert(ino, key.to_string());
+                    self.by_key.insert(key.to_string(), ino);
+                    return ino;
+                }
+                Some(other) => {
+                    warn!(
+                        ino,
+                        key,
+                        other = other.as_str(),
+                        salt,
+                        "inode collision, rehashing"
+                    );
+                    salt += 1;
+                }
+            }
+        }
+    }
+
+    pub fn key(&self, ino: u64) -> Option<&str> {
+        self.by_ino.get(&ino).map(String::as_str)
+    }
+
+    pub fn ino(&self, key: &str) -> Option<u64> {
+        self.by_key.get(key).copied()
+    }
+
+    /// Forget an inode (node vanished on the server). The root is never removed.
+    pub fn remove(&mut self, ino: u64) {
+        if ino == ROOT_INO {
+            return;
+        }
+        if let Some(key) = self.by_ino.remove(&ino) {
+            self.by_key.remove(&key);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_ino.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_ino.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, kind: ItemKind, name: &str) -> BaseItem {
+        BaseItem {
+            id: id.into(),
+            name: name.into(),
+            sort_name: None,
+            item_type: Some(kind),
+            is_folder: matches!(
+                kind,
+                ItemKind::Show | ItemKind::Season | ItemKind::Folder | ItemKind::CollectionFolder
+            ),
+            collection_type: None,
+            production_year: None,
+            index_number: None,
+            index_number_end: None,
+            parent_index_number: None,
+            location_type: Some(LocationType::FileSystem),
+            date_created: Some("2022-05-05T14:52:57.5546072Z".into()),
+            path: None,
+            media_type: matches!(kind, ItemKind::Movie | ItemKind::Episode | ItemKind::Video)
+                .then_some(MediaType::Video),
+            series_name: None,
+            media_sources: Vec::new(),
+        }
+    }
+
+    fn src(id: &str, name: Option<&str>, path: &str, size: Option<u64>) -> MediaSource {
+        MediaSource {
+            id: Some(id.into()),
+            name: name.map(Into::into),
+            path: Some(path.into()),
+            container: Some("mkv".into()),
+            size,
+            protocol: Some(MediaProtocol::File),
+        }
+    }
+
+    fn names(e: &[Entry]) -> Vec<&str> {
+        e.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    fn sorted_names(e: Vec<Entry>) -> Vec<String> {
+        let mut v: Vec<String> = e.into_iter().map(|e| e.name).collect();
+        v.sort();
+        v
+    }
+
+    // --- naming table ---
+
+    #[test]
+    fn library_names_and_filter() {
+        let mut movies = item("L1", ItemKind::CollectionFolder, "Movies");
+        movies.collection_type = Some(CollectionType::Movies);
+        let mut shows = item("L2", ItemKind::CollectionFolder, "Shows");
+        shows.collection_type = Some(CollectionType::TvShows);
+        let mixed = item("L3", ItemKind::CollectionFolder, "Home/videos");
+        let mut music = item("L4", ItemKind::CollectionFolder, "Music");
+        music.collection_type = Some(CollectionType::Other);
+        let views = [movies, shows, mixed, music];
+        let e = library_entries(&views, &[]);
+        assert_eq!(names(&e), ["Home\u{2215}videos", "Movies", "Shows"]);
+        assert!(matches!(
+            e[0].kind,
+            EntryKind::Dir(DirKind::Library {
+                kind: LibraryKind::Generic,
+                ..
+            })
+        ));
+        let e = library_entries(&views, &["shows".into(), "L1".into()]);
+        assert_eq!(names(&e), ["Movies", "Shows"]);
+    }
+
+    #[test]
+    fn movie_folder_and_single_file() {
+        let mut m = item("m1", ItemKind::Movie, "Dune");
+        m.production_year = Some(2021);
+        m.media_sources = vec![src("s1", Some("dune"), "/x/Dune.2021.mkv", Some(100))];
+        let e = entries_from_items(&[m.clone()], None);
+        assert_eq!(names(&e), ["Dune (2021)"]);
+        assert_eq!(e[0].key, "m1");
+        let files = movie_entries(&m);
+        assert_eq!(names(&files), ["Dune (2021).mkv"]);
+        assert_eq!(files[0].key, "m1:s1");
+        assert_eq!(files[0].size(), 100);
+    }
+
+    #[test]
+    fn movie_without_year() {
+        let mut m = item("m1", ItemKind::Movie, "Alien");
+        m.media_sources = vec![src("s1", None, "/x/a.mp4", Some(1))];
+        assert_eq!(names(&entries_from_items(&[m.clone()], None)), ["Alien"]);
+        assert_eq!(names(&movie_entries(&m)), ["Alien.mp4"]);
+    }
+
+    #[test]
+    fn movie_several_sources() {
+        let mut m = item("m1", ItemKind::Movie, "Alien");
+        m.production_year = Some(1979);
+        m.media_sources = vec![
+            src("s1", Some("Director's Cut"), "/x/a1.mkv", Some(1)),
+            src("s2", Some("Theatrical"), "/x/a2.mkv", Some(2)),
+            src("s3", None, "/x/a3.avi", Some(3)),
+        ];
+        let got = sorted_names(movie_entries(&m));
+        assert_eq!(
+            got,
+            [
+                "Alien (1979) - Director's Cut.mkv",
+                "Alien (1979) - Theatrical.mkv",
+                "Alien (1979) - v3.avi"
+            ]
+        );
+    }
+
+    #[test]
+    fn series_and_seasons() {
+        let mut s = item("se", ItemKind::Show, "The Expanse");
+        s.production_year = Some(2015);
+        let mut s1 = item("s1", ItemKind::Season, "Saison 1");
+        s1.index_number = Some(1);
+        let mut s0 = item("s0", ItemKind::Season, "Spéciaux");
+        s0.index_number = Some(0);
+        let unknown = item("sx", ItemKind::Season, "Saison inconnue");
+        assert_eq!(
+            names(&entries_from_items(&[s], None)),
+            ["The Expanse (2015)"]
+        );
+        let e = entries_from_items(&[s1, s0, unknown], None);
+        let got = sorted_names(e.clone());
+        assert_eq!(got, ["Saison inconnue", "Season 01", "Specials"]);
+        let season = e.iter().find(|e| e.name == "Season 01").unwrap();
+        assert!(matches!(
+            &season.kind,
+            EntryKind::Dir(DirKind::Season { index: Some(1), .. })
+        ));
+    }
+
+    #[test]
+    fn episodes() {
+        let mut e1 = item("e1", ItemKind::Episode, "Dulcinea");
+        e1.parent_index_number = Some(1);
+        e1.index_number = Some(1);
+        e1.media_sources = vec![src("x1", Some("a"), "/s/e1.mkv", Some(1))];
+        let mut e9 = item("e9", ItemKind::Episode, "Critical Mass");
+        e9.parent_index_number = Some(1);
+        e9.index_number = Some(9);
+        e9.index_number_end = Some(10);
+        e9.media_sources = vec![src("x9", None, "/s/e9.mkv", Some(1))];
+        let mut nonum = item("en", ItemKind::Episode, "Bonus clip");
+        nonum.media_sources = vec![src("xn", None, "/s/clip.mp4", Some(1))];
+        let mut noparent = item("ep", ItemKind::Episode, "Fallback");
+        noparent.index_number = Some(3);
+        noparent.media_sources = vec![src("xp", None, "/s/p.mkv", Some(1))];
+        let mut multi = item("em", ItemKind::Episode, "Pilot");
+        multi.parent_index_number = Some(1);
+        multi.index_number = Some(1);
+        multi.media_sources = vec![
+            src("m1", Some("1080p"), "/s/p1.mkv", Some(1)),
+            src("m2", None, "/s/p2.mkv", Some(1)),
+        ];
+        let got = sorted_names(entries_from_items(
+            &[e1, e9, nonum, noparent, multi],
+            Some(2),
+        ));
+        assert_eq!(
+            got,
+            [
+                "Bonus clip.mp4",
+                "S01E01 - Dulcinea.mkv",
+                "S01E01 - Pilot - 1080p.mkv",
+                "S01E01 - Pilot - v2.mkv",
+                "S01E09-E10 - Critical Mass.mkv",
+                "S02E03 - Fallback.mkv",
+            ]
+        );
+    }
+
+    #[test]
+    fn generic_folder_and_video() {
+        let f = item("f", ItemKind::Folder, "Holidays");
+        let mut v = item("v", ItemKind::Video, "Beach");
+        v.media_sources = vec![src("vs", None, "/h/beach.MP4", Some(1))];
+        let audio = {
+            let mut a = item("a", ItemKind::Audio, "Song");
+            a.media_type = Some(MediaType::Other);
+            a.media_sources = vec![src("as", None, "/h/song.mp3", Some(1))];
+            a
+        };
+        let mut boxset = item("b", ItemKind::BoxSet, "Collection");
+        boxset.is_folder = true;
+        let mut future = item("u", ItemKind::Other, "Future folder kind");
+        future.is_folder = true;
+        let mut unknown_file = item("w", ItemKind::Other, "Unknown non-video");
+        unknown_file.media_type = None;
+        let got = sorted_names(entries_from_items(
+            &[f, v, audio, boxset, future, unknown_file],
+            None,
+        ));
+        assert_eq!(got, ["Beach.MP4", "Future folder kind", "Holidays"]);
+    }
+
+    // --- filtering ---
+
+    #[test]
+    fn skips_virtual_and_remote() {
+        let mut virt = item("v", ItemKind::Episode, "Missing");
+        virt.location_type = Some(LocationType::Virtual);
+        virt.index_number = Some(1);
+        let mut remote = item("r", ItemKind::Movie, "Remote");
+        let mut rs = src("rs", None, "http://x/y.strm", Some(1));
+        rs.protocol = Some(MediaProtocol::Other);
+        remote.media_sources = vec![rs];
+        assert!(entries_from_items(&[virt, remote], None).is_empty());
+        // A virtual season is kept: it can hold real episodes.
+        let mut vs = item("vs", ItemKind::Season, "Saison 1");
+        vs.location_type = Some(LocationType::Virtual);
+        vs.index_number = Some(1);
+        assert_eq!(names(&entries_from_items(&[vs], None)), ["Season 01"]);
+    }
+
+    #[test]
+    fn mixed_source_protocols() {
+        let mut m = item("m", ItemKind::Movie, "Mixed");
+        let mut http = src("h", Some("web"), "http://x", Some(1));
+        http.protocol = Some(MediaProtocol::Other);
+        m.media_sources = vec![src("f", Some("disk"), "/a.mkv", Some(1)), http];
+        // Only one usable source left: single-source naming.
+        assert_eq!(names(&movie_entries(&m)), ["Mixed.mkv"]);
+    }
+
+    // --- extensions ---
+
+    #[test]
+    fn extensions() {
+        let mut ms = src("s", None, "/a/b.c/Movie.mkv", None);
+        assert_eq!(source_ext(&ms).as_deref(), Some("mkv"));
+        ms.path = Some("/a/b.c/NoExt".into());
+        ms.container = Some("mov,mp4,m4a".into());
+        assert_eq!(source_ext(&ms).as_deref(), Some("mov"));
+        ms.path = Some("/a/.hidden".into());
+        assert_eq!(source_ext(&ms).as_deref(), Some("mov"));
+        ms.path = None;
+        ms.container = None;
+        assert_eq!(source_ext(&ms), None);
+        ms.path = Some("C:\\x\\film.avi".into());
+        assert_eq!(source_ext(&ms).as_deref(), Some("avi"));
+    }
+
+    // --- sanitizing ---
+
+    #[test]
+    fn sanitizing() {
+        assert_eq!(sanitize("AC/DC"), "AC\u{2215}DC");
+        assert_eq!(sanitize("a\0b\nc\u{7f}"), "abc");
+        assert_eq!(sanitize("  ..Hidden.. "), "Hidden");
+        assert_eq!(sanitize("."), "_");
+        assert_eq!(sanitize(".."), "_");
+        assert_eq!(sanitize("   "), "_");
+        assert_eq!(sanitize("Mr. Robot"), "Mr. Robot");
+    }
+
+    #[test]
+    fn truncation_keeps_extension_and_chars() {
+        let long = "é".repeat(200); // 400 bytes
+        let n = build_name(&long, Some("mkv"), 1);
+        assert!(n.len() <= NAME_MAX, "{}", n.len());
+        assert!(n.ends_with(".mkv"));
+        assert!(n.trim_end_matches(".mkv").chars().all(|c| c == 'é'));
+        let n2 = build_name(&long, Some("mkv"), 2);
+        assert!(n2.len() <= NAME_MAX && n2.ends_with(" (2).mkv"));
+        let ascii = "a".repeat(300);
+        assert_eq!(build_name(&ascii, None, 1).len(), NAME_MAX);
+    }
+
+    #[test]
+    fn collisions_are_stable() {
+        let mk = |id: &str, sort: &str| {
+            let mut m = item(id, ItemKind::Movie, "Same");
+            m.sort_name = Some(sort.into());
+            m.media_sources = vec![src(&format!("{id}s"), None, "/a.mkv", Some(1))];
+            m
+        };
+        let a = mk("b-id", "same");
+        let b = mk("a-id", "same");
+        let c = mk("c-id", "aaa");
+        let e1 = entries_from_items(&[a.clone(), b.clone(), c.clone()], None);
+        let e2 = entries_from_items(&[c, b, a], None);
+        let pairs = |e: &[Entry]| {
+            e.iter()
+                .map(|e| (e.key.clone(), e.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(&e1), pairs(&e2));
+        assert_eq!(
+            pairs(&e1),
+            [
+                ("c-id".to_string(), "Same".to_string()),
+                ("a-id".to_string(), "Same (2)".to_string()),
+                ("b-id".to_string(), "Same (3)".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn collision_with_existing_suffix() {
+        let mut a = item("1", ItemKind::Folder, "X (2)");
+        a.sort_name = Some("a".into());
+        let mut b = item("2", ItemKind::Folder, "X");
+        b.sort_name = Some("b".into());
+        let mut c = item("3", ItemKind::Folder, "X");
+        c.sort_name = Some("c".into());
+        assert_eq!(
+            names(&entries_from_items(&[a, b, c], None)),
+            ["X (2)", "X", "X (3)"]
+        );
+    }
+
+    #[test]
+    fn mtime_parsed() {
+        let mut m = item("m", ItemKind::Movie, "M");
+        m.media_sources = vec![src("s", None, "/a.mkv", Some(1))];
+        let e = movie_entries(&m);
+        let t = e[0].mtime.unwrap();
+        let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs, 1_651_762_377);
+    }
+
+    // --- real fixtures ---
+
+    fn fixture(name: &str) -> Vec<BaseItem> {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let json = std::fs::read_to_string(path).unwrap();
+        let r: crate::jellyfin::model::QueryResult<BaseItem> = serde_json::from_str(&json).unwrap();
+        r.items
+    }
+
+    #[test]
+    fn fixture_movies() {
+        let items = fixture("movies.json");
+        assert_eq!(items.len(), 4);
+        // The remote (.strm) movie is skipped; the one without Size is kept.
+        let e = entries_from_items(&items, None);
+        let got: Vec<&str> = names(&e);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got.contains(&"Example Hero (2012)"));
+        assert!(!got.iter().any(|n| n.starts_with("Sample Three")));
+        let hero = items
+            .iter()
+            .find(|i| i.name == "Example Hero")
+            .unwrap();
+        let files = sorted_names(movie_entries(hero));
+        assert_eq!(
+            files,
+            [
+                "Example Hero (2012) - UHD 2160p.mkv",
+                "Example Hero (2012) - standard.mkv",
+            ]
+        );
+        let nosize = items.iter().find(|i| i.name == "Sample Two").unwrap();
+        assert_eq!(nosize.media_sources[0].size, None);
+    }
+
+    #[test]
+    fn fixture_episodes_and_seasons() {
+        let eps = fixture("episodes.json");
+        assert_eq!(eps.len(), 3);
+        let e = entries_from_items(&eps, Some(1));
+        assert_eq!(
+            names(&e),
+            [
+                "S01E01 - Pilot.mkv",
+                "S01E02 - Second Episode.mkv"
+            ]
+        );
+        let seasons = entries_from_items(&fixture("seasons.json"), None);
+        assert_eq!(seasons.len(), 6);
+        assert_eq!(seasons[0].name, "Season 01");
+    }
+
+    #[test]
+    fn fixture_user_views() {
+        let views = fixture("user_views.json");
+        let e = library_entries(&views, &[]);
+        // music, boxsets and playlists are not exposed.
+        assert_eq!(e.len(), views.len() - 3);
+        assert!(e.iter().any(|e| e.name == "Documentaries"));
+    }
+
+    // --- inodes ---
+
+    #[test]
+    fn inodes_stable_and_reserved() {
+        let mut t1 = InodeTable::new();
+        let mut t2 = InodeTable::new();
+        let a = t1.assign("item-a");
+        let b = t1.assign("item-a:src");
+        assert_ne!(a, b);
+        assert_eq!(t1.assign("item-a"), a);
+        assert_eq!(t2.assign("item-a:src"), b);
+        assert_eq!(t2.assign("item-a"), a);
+        assert_eq!(t1.key(a), Some("item-a"));
+        assert_eq!(t1.ino("item-a:src"), Some(b));
+        assert_eq!(t1.ino(""), Some(ROOT_INO));
+        for i in 0..10_000 {
+            let ino = hash_key(&format!("k{i}"), 0);
+            assert!(ino > ROOT_INO);
+        }
+    }
+
+    #[test]
+    fn inode_zero_and_one_remapped() {
+        assert_eq!(remap_reserved(0), 2);
+        assert_eq!(remap_reserved(1), 3);
+        assert_eq!(remap_reserved(2), 2);
+        assert_eq!(remap_reserved(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn forced_collision_rehashes() {
+        let mut t = InodeTable::new();
+        let fixed = |key: &str, salt: u64| if salt == 0 { 42 } else { hash_key(key, salt) };
+        let a = t.assign_with("a", fixed);
+        let b = t.assign_with("b", fixed);
+        assert_eq!(a, 42);
+        assert_ne!(b, 42);
+        assert_eq!(t.assign_with("b", fixed), b);
+        t.remove(a);
+        assert_eq!(t.key(42), None);
+        t.remove(ROOT_INO);
+        assert_eq!(t.key(ROOT_INO), Some(""));
+    }
+}

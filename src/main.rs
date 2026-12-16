@@ -6,8 +6,16 @@ use clap::Parser;
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
-use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs};
-use jellyfs::jellyfin::{ClientConfig, JellyfinClient};
+use std::io::Write;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use futures::future::{BoxFuture, join_all};
+use tokio::sync::Semaphore;
+
+use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, TreeArgs};
+use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
+use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, load_children};
 use jellyfs::{password, state};
 
 fn main() -> ExitCode {
@@ -79,7 +87,7 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Command::Check(args) => rt.block_on(check(&client, &args)),
-        Command::Tree(_) => bail!("`tree` is not implemented yet (milestone M1)"),
+        Command::Tree(args) => rt.block_on(tree(client, &args)),
         Command::Mount(_) => bail!("`mount` is not implemented yet (milestone M2)"),
     }
 }
@@ -118,12 +126,168 @@ async fn check_logged_in(client: &JellyfinClient) -> Result<()> {
     let views = client.user_views().await?;
     println!("Libraries: {}", views.len());
     for v in &views {
-        let kind = v.collection_type.as_deref().unwrap_or("mixed");
-        let note = match kind {
-            "movies" | "tvshows" | "homevideos" | "mixed" | "folders" => "",
-            _ => "  (not exposed in V1)",
+        let note = match LibraryKind::from_collection_type(v.collection_type) {
+            Some(LibraryKind::Movies) => "movies",
+            Some(LibraryKind::TvShows) => "tv shows",
+            Some(LibraryKind::Generic) => "browsed by folder",
+            None => "not exposed in V1",
         };
-        println!("  - {} [{kind}] id={}{note}", v.name, v.id);
+        println!("  - {} [{note}] id={}", v.name, v.id);
     }
     Ok(())
+}
+
+/// Concurrent folder loads during `tree`.
+const TREE_CONCURRENCY: usize = 8;
+
+struct Walked {
+    entry: Entry,
+    children: Option<Result<Vec<Walked>, ApiError>>,
+}
+
+/// Load `dir`'s children and, while `levels` allows, theirs. A failing
+/// subfolder is reported in place; only the root failing is fatal.
+fn walk(
+    client: Arc<JellyfinClient>,
+    dir: DirKind,
+    filter: Arc<Vec<String>>,
+    levels: Option<usize>,
+    sem: Arc<Semaphore>,
+) -> BoxFuture<'static, Result<Vec<Walked>, ApiError>> {
+    async move {
+        let entries = {
+            let _permit = sem.acquire().await.ok();
+            load_children(&client, &dir, &filter).await?
+        };
+        let below = levels.map(|l| l.saturating_sub(1));
+        let futs = entries.into_iter().map(|entry| {
+            let (client, filter, sem) = (client.clone(), filter.clone(), sem.clone());
+            async move {
+                let children = match (&entry.kind, below) {
+                    (EntryKind::Dir(d), None) => {
+                        Some(walk(client, d.clone(), filter, None, sem).await)
+                    }
+                    (EntryKind::Dir(d), Some(l)) if l > 0 => {
+                        Some(walk(client, d.clone(), filter, Some(l), sem).await)
+                    }
+                    _ => None,
+                };
+                Walked { entry, children }
+            }
+        });
+        Ok(join_all(futs).await)
+    }
+    .boxed()
+}
+
+#[derive(Default)]
+struct Totals {
+    dirs: u64,
+    files: u64,
+    bytes: u64,
+    errors: u64,
+}
+
+fn print_tree(
+    out: &mut impl Write,
+    nodes: &[Walked],
+    prefix: &str,
+    totals: &mut Totals,
+) -> std::io::Result<()> {
+    for (i, node) in nodes.iter().enumerate() {
+        let last = i + 1 == nodes.len();
+        let (branch, next) = if last {
+            ("└── ", "    ")
+        } else {
+            ("├── ", "│   ")
+        };
+        match &node.entry.kind {
+            EntryKind::Dir(_) => {
+                totals.dirs += 1;
+                writeln!(out, "{prefix}{branch}{}/", node.entry.name)?;
+            }
+            EntryKind::File(f) => {
+                totals.files += 1;
+                totals.bytes += f.size;
+                writeln!(
+                    out,
+                    "{prefix}{branch}{}  [{}]",
+                    node.entry.name,
+                    human_size(f.size)
+                )?;
+            }
+        }
+        match &node.children {
+            Some(Ok(children)) => print_tree(out, children, &format!("{prefix}{next}"), totals)?,
+            Some(Err(e)) => {
+                totals.errors += 1;
+                writeln!(out, "{prefix}{next}<error: {}>", e.chain())?;
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
+    client.public_info().await?;
+    client.login().await?;
+    let client = Arc::new(client);
+    let filter = Arc::new(args.libraries.clone());
+    let result = walk(
+        client.clone(),
+        DirKind::Root,
+        filter,
+        args.depth,
+        Arc::new(Semaphore::new(TREE_CONCURRENCY)),
+    )
+    .await;
+    if let Err(e) = client.logout().await {
+        warn!(error = e.chain(), "logout failed");
+    }
+    let nodes = result?;
+    if nodes.is_empty() && !args.libraries.is_empty() {
+        bail!("no supported library matches {:?}", args.libraries);
+    }
+    let mut totals = Totals::default();
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    let printed = writeln!(out, "/")
+        .and_then(|_| print_tree(&mut out, &nodes, "", &mut totals))
+        .and_then(|_| {
+            writeln!(
+                out,
+                "\n{} folders, {} files, {}{}",
+                totals.dirs,
+                totals.files,
+                human_size(totals.bytes),
+                if totals.errors > 0 {
+                    format!(", {} errors", totals.errors)
+                } else {
+                    String::new()
+                }
+            )
+        })
+        .and_then(|_| out.flush());
+    match printed {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(()) if totals.errors > 0 => bail!("{} folders could not be listed", totals.errors),
+        Ok(()) => Ok(()),
+    }
 }

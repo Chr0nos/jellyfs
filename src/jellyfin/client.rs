@@ -5,7 +5,10 @@
 //! token and password live in [`SecretString`]s and the header value is marked
 //! sensitive, so neither appears in logs or `Debug` output.
 
+use std::collections::HashSet;
 use std::sync::RwLock;
+
+use futures::{StreamExt, TryStreamExt};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -16,10 +19,18 @@ use serde_json::json;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use super::model::{AuthenticationResult, BaseItem, QueryResult, SystemInfo, major_version};
+use super::model::{
+    AuthenticationResult, BaseItem, ItemKind, QueryResult, SystemInfo, major_version,
+};
 
 pub const CLIENT_NAME: &str = "jellyfs";
 pub const MIN_MAJOR_VERSION: u32 = 12;
+/// Items per page for `GET /Items`.
+pub const PAGE_SIZE: u32 = 500;
+/// Pages of `GET /Items` fetched at once after the first one.
+pub const PAGE_CONCURRENCY: usize = 4;
+/// `fields=` requested on every item listing.
+pub const ITEM_FIELDS: &str = "MediaSources,Path,DateCreated,SortName";
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -49,6 +60,8 @@ pub enum ApiError {
     Decode { path: String, reason: String },
     #[error("{0}")]
     NotJellyfin(String),
+    #[error("GET {path}: server ignored the Range header (HTTP {status} instead of 206)")]
+    RangeIgnored { path: String, status: StatusCode },
     #[error("Jellyfin {0} is not supported: jellyfs needs Jellyfin {MIN_MAJOR_VERSION}.0 or later")]
     UnsupportedVersion(String),
 }
@@ -119,6 +132,10 @@ pub struct JellyfinClient {
     device_id: String,
     read_timeout: Duration,
     retries: u32,
+    page_size: u32,
+    /// Serializes logins: Jellyfin revokes the previous token of a device on
+    /// each login, so concurrent re-logins would invalidate each other.
+    login_lock: tokio::sync::Mutex<()>,
     /// Never held across an `.await`.
     session: RwLock<Option<Session>>,
 }
@@ -159,8 +176,16 @@ impl JellyfinClient {
             device_id: cfg.device_id,
             read_timeout: cfg.read_timeout,
             retries: cfg.retries,
+            page_size: PAGE_SIZE,
+            login_lock: tokio::sync::Mutex::new(()),
             session: RwLock::new(None),
         })
+    }
+
+    /// Override the page size of `GET /Items` (tests).
+    pub fn with_page_size(mut self, page_size: u32) -> Self {
+        self.page_size = page_size.max(1);
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -285,18 +310,14 @@ impl JellyfinClient {
     ) -> Result<Response, ApiError> {
         let token = match self.token() {
             Some(t) => t,
-            None => {
-                self.login().await?;
-                self.token().ok_or(ApiError::BadCredentials)?
-            }
+            None => self.relogin(None).await?,
         };
         let resp = self
             .send_retrying(&method, path, build, Some(&token))
             .await?;
         let resp = if resp.status() == StatusCode::UNAUTHORIZED {
             info!(path, "token rejected, logging in again");
-            self.login().await?;
-            let token = self.token().ok_or(ApiError::BadCredentials)?;
+            let token = self.relogin(Some(&token)).await?;
             self.send_retrying(&method, path, build, Some(&token))
                 .await?
         } else {
@@ -338,8 +359,28 @@ impl JellyfinClient {
         Ok(info)
     }
 
+    /// Log in unless another task already replaced `stale` (single-flight).
+    /// Returns the current token.
+    async fn relogin(&self, stale: Option<&SecretString>) -> Result<SecretString, ApiError> {
+        let _guard = self.login_lock.lock().await;
+        let refreshed = match (self.token(), stale) {
+            (Some(cur), Some(old)) => cur.expose_secret() != old.expose_secret(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !refreshed {
+            self.login_unlocked().await?;
+        }
+        self.token().ok_or(ApiError::BadCredentials)
+    }
+
     /// `POST /Users/AuthenticateByName`; stores the token and user id.
     pub async fn login(&self) -> Result<(), ApiError> {
+        let _guard = self.login_lock.lock().await;
+        self.login_unlocked().await
+    }
+
+    async fn login_unlocked(&self) -> Result<(), ApiError> {
         let path = "/Users/AuthenticateByName";
         let body = json!({
             "Username": self.username,
@@ -406,13 +447,129 @@ impl JellyfinClient {
         Ok(r.items)
     }
 
+    /// `GET /Items?userId=&parentId=…`, following pagination until
+    /// `TotalRecordCount`. `include_item_types` is always sent together with
+    /// `recursive=true` (Jellyfin 12 changed how `recursive` applies with filters).
+    ///
+    /// The first page gives the total; the remaining pages are then fetched
+    /// [`PAGE_CONCURRENCY`] at a time. Items are de-duplicated by id, in case
+    /// the library changes between pages.
+    pub async fn items(
+        &self,
+        parent_id: &str,
+        include_item_types: Option<ItemKind>,
+    ) -> Result<Vec<BaseItem>, ApiError> {
+        let user_id = self.require_user_id().await?;
+        let first = self
+            .items_page(&user_id, parent_id, include_item_types, 0)
+            .await?;
+        let total = first.total_record_count;
+        let mut out = first.items;
+        if !out.is_empty() && (out.len() as u64) < total {
+            let starts = (out.len() as u64..total).step_by(self.page_size as usize);
+            let pages: Vec<QueryResult<BaseItem>> = futures::stream::iter(starts)
+                .map(|start| self.items_page(&user_id, parent_id, include_item_types, start))
+                .buffered(PAGE_CONCURRENCY)
+                .try_collect()
+                .await?;
+            let mut seen: HashSet<String> = out.iter().map(|i| i.id.clone()).collect();
+            for page in pages {
+                out.extend(page.items.into_iter().filter(|i| seen.insert(i.id.clone())));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn items_page(
+        &self,
+        user_id: &str,
+        parent_id: &str,
+        include_item_types: Option<ItemKind>,
+        start: u64,
+    ) -> Result<QueryResult<BaseItem>, ApiError> {
+        let mut q: Vec<(&str, String)> = vec![
+            ("userId", user_id.to_string()),
+            ("parentId", parent_id.to_string()),
+            ("fields", ITEM_FIELDS.to_string()),
+            ("enableImages", "false".into()),
+            ("enableUserData", "false".into()),
+            ("sortBy", "SortName".into()),
+            ("startIndex", start.to_string()),
+            ("limit", self.page_size.to_string()),
+        ];
+        if let Some(types) = include_item_types {
+            q.push(("recursive", "true".into()));
+            q.push(("includeItemTypes", types.as_str().to_string()));
+        }
+        self.get_json("/Items", &q).await
+    }
+
+    /// Size of a media source from a `Range: bytes=0-0` request on the stream
+    /// route, read from `Content-Range`. The body is not read.
+    pub async fn probe_size(&self, item_id: &str, media_source_id: &str) -> Result<u64, ApiError> {
+        let path = format!("/Videos/{item_id}/stream");
+        let q = [("static", "true"), ("mediaSourceId", media_source_id)];
+        let resp = self
+            .send(Method::GET, &path, &|r| {
+                r.query(&q).header(reqwest::header::RANGE, "bytes=0-0")
+            })
+            .await?;
+        let status = resp.status();
+        let range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        drop(resp);
+        match (status, range) {
+            (StatusCode::PARTIAL_CONTENT, Some(cr)) => cr.total.ok_or(ApiError::Decode {
+                path,
+                reason: "Content-Range without total size".into(),
+            }),
+            (StatusCode::PARTIAL_CONTENT, None) => Err(ApiError::Decode {
+                path,
+                reason: "206 without a valid Content-Range".into(),
+            }),
+            (s, _) if s.is_success() => Err(ApiError::RangeIgnored { path, status: s }),
+            (s, _) => Err(ApiError::Status {
+                method: Method::GET,
+                path,
+                status: s,
+            }),
+        }
+    }
+
     async fn require_user_id(&self) -> Result<String, ApiError> {
         if let Some(id) = self.user_id() {
             return Ok(id);
         }
-        self.login().await?;
+        self.relogin(None).await?;
         self.user_id().ok_or(ApiError::BadCredentials)
     }
+}
+
+/// A parsed `Content-Range: bytes start-end/total` (total may be `*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+pub fn parse_content_range(v: &str) -> Option<ContentRange> {
+    let rest = v.trim().strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.trim().split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    if end < start || total.is_some_and(|t| end >= t) {
+        return None;
+    }
+    Some(ContentRange { start, end, total })
 }
 
 fn check_version(info: &SystemInfo) -> Result<(), ApiError> {
@@ -502,6 +659,30 @@ mod tests {
             client().url("/UserViews"),
             "https://jf.example/base/UserViews"
         );
+    }
+
+    #[test]
+    fn content_range() {
+        assert_eq!(
+            parse_content_range("bytes 0-0/4690444720"),
+            Some(ContentRange {
+                start: 0,
+                end: 0,
+                total: Some(4690444720)
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 10-19/*"),
+            Some(ContentRange {
+                start: 10,
+                end: 19,
+                total: None
+            })
+        );
+        assert_eq!(parse_content_range("bytes 10-5/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+        assert_eq!(parse_content_range("bytes */100"), None);
     }
 
     #[test]
