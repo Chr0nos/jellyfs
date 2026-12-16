@@ -22,9 +22,10 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 ```
 
 > **Status: work in progress.** The project is built milestone by milestone (see
-> [Roadmap](#roadmap)). Today **M0 and M1** are done: argument parsing, password handling,
-> logging, `jellyfs check` and `jellyfs tree`. `mount` prints "not implemented yet". This README
-> describes the target design and marks which parts already exist.
+> [Roadmap](#roadmap)). Today **M0, M1 and M2** are done: argument parsing, password handling,
+> logging, `jellyfs check`, `jellyfs tree`, and `jellyfs mount` with browsing (`ls`, `stat`,
+> `find`). Reading file contents comes with M3. This README describes the target design and marks
+> which parts already exist.
 
 ## Contents
 
@@ -204,7 +205,7 @@ install -m600 /dev/null ~/.config/jellyfs.pw && $EDITOR ~/.config/jellyfs.pw
 jellyfs check --server … --username alice --password-file ~/.config/jellyfs.pw
 ```
 
-### Mount (planned, milestones M2 to M5)
+### Mount (browsing available now; reading in M3, background mode in M5)
 
 ```sh
 mkdir -p /mnt/jellyfin
@@ -337,9 +338,9 @@ jellyfs/
 │   │   ├── client.rs       # auth, retries, re-login on 401, paginated /Items, size probe
 │   │   └── model.rs        # serde structs: trimmed BaseItemDto, MediaSourceInfo, SystemInfo
 │   ├── tree.rs             # Jellyfin items → named nodes, sanitizing, collisions, inodes
-│   ├── meta_cache.rs       # (M2) directory listings with TTL and request dedup
+│   ├── meta_cache.rs       # inode → node table, folder listings with TTL, one load per folder
 │   ├── block_cache.rs      # (M4) data blocks, LRU, in-flight sharing, read-ahead
-│   └── fs.rs               # (M2) impl fuser::Filesystem
+│   └── fs.rs               # impl fuser::Filesystem: cached answers or tokio tasks, EROFS
 ├── examples/
 │   └── api_dump.rs         # dev tool: log in and print the raw JSON of one GET
 └── tests/
@@ -408,8 +409,8 @@ is safe to share.
 | --- | --- | --- |
 | M0 Foundation | CLI, password input, logging, OpenAPI copy, `jellyfs check` | done |
 | M1 Client and model | pagination, item queries, tree building and naming, `jellyfs tree` | done |
-| M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | next |
-| M3 Direct reads | `read` with one `Range` request per call; choose the default read route | |
+| M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | done |
+| M3 Direct reads | `read` with one `Range` request per call; choose the default read route | next |
 | M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | |
 | M5 Polish | deadlines, signals, background mode, end-to-end tests, systemd example | |
 

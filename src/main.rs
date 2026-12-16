@@ -13,7 +13,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
 use tokio::sync::Semaphore;
 
-use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, TreeArgs};
+use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, MountArgs, TreeArgs};
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
 use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, load_children};
 use jellyfs::{password, state};
@@ -88,7 +88,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check(args) => rt.block_on(check(&client, &args)),
         Command::Tree(args) => rt.block_on(tree(client, &args)),
-        Command::Mount(_) => bail!("`mount` is not implemented yet (milestone M2)"),
+        Command::Mount(args) => mount(client, &args, rt),
     }
 }
 
@@ -290,4 +290,112 @@ async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
         Ok(()) if totals.errors > 0 => bail!("{} folders could not be listed", totals.errors),
         Ok(()) => Ok(()),
     }
+}
+
+/// Check the mount point: an existing, empty directory.
+fn check_mountpoint(path: &std::path::Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("mount point {} does not exist", path.display()))?;
+    if !meta.is_dir() {
+        bail!("mount point {} is not a directory", path.display());
+    }
+    let mut entries = std::fs::read_dir(path)
+        .with_context(|| format!("cannot read mount point {}", path.display()))?;
+    if entries.next().is_some() {
+        bail!(
+            "mount point {} is not empty (or something is already mounted there; \
+             try `fusermount3 -u {}`)",
+            path.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn mount(client: JellyfinClient, args: &MountArgs, rt: tokio::runtime::Runtime) -> Result<()> {
+    use jellyfs::fs::{FsConfig, JellyFs};
+    use jellyfs::meta_cache::MetaCache;
+
+    check_mountpoint(&args.mountpoint)?;
+    if !args.foreground {
+        warn!("background mode is not implemented yet: staying in the foreground");
+    }
+
+    // Fail before mounting if the server is unreachable or the login fails.
+    let views = rt.block_on(async {
+        client.public_info().await?;
+        client.login().await?;
+        client.user_views().await
+    })?;
+    let libraries = jellyfs::tree::library_entries(&views, &args.libraries);
+    if libraries.is_empty() {
+        bail!(
+            "no supported library to mount (filter: {:?})",
+            args.libraries
+        );
+    }
+
+    let client = Arc::new(client);
+    let meta = MetaCache::new(
+        client.clone(),
+        args.libraries.clone(),
+        Duration::from_secs(args.metadata_ttl),
+    );
+    // SAFETY: getuid/getgid cannot fail.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let cfg = FsConfig {
+        uid,
+        gid,
+        mount_time: std::time::SystemTime::now(),
+        op_timeout: Duration::from_secs(args.common.read_timeout),
+        block_size: u32::try_from(args.block_size.saturating_mul(1024)).unwrap_or(u32::MAX),
+    };
+    let destroyed = Arc::new(tokio::sync::Notify::new());
+    let fs = JellyFs::new(meta, cfg, rt.handle().clone(), destroyed.clone());
+
+    let mut config = fuser::Config::default();
+    config.mount_options = vec![
+        fuser::MountOption::RO,
+        fuser::MountOption::FSName("jellyfs".into()),
+        fuser::MountOption::Subtype("jellyfin".into()),
+        fuser::MountOption::DefaultPermissions,
+        fuser::MountOption::NoAtime,
+        fuser::MountOption::AutoUnmount,
+    ];
+    if args.allow_other {
+        config.acl = fuser::SessionACL::All;
+    }
+    let session = fuser::spawn_mount(fs, &args.mountpoint, &config)
+        .with_context(|| format!("cannot mount on {}", args.mountpoint.display()))?;
+    tracing::info!(
+        mountpoint = %args.mountpoint.display(),
+        libraries = libraries.len(),
+        "mounted; unmount with `fusermount3 -u {}` or Ctrl-C",
+        args.mountpoint.display()
+    );
+
+    // Wait for Ctrl-C, SIGTERM, or an external unmount.
+    let signalled = rt.block_on(async {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => true,
+            _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => true,
+            _ = destroyed.notified() => false,
+        }
+    });
+    let ended = if signalled {
+        tracing::info!("signal received, unmounting");
+        session.umount_and_join()
+    } else {
+        session.join()
+    };
+    if let Err(e) = ended {
+        warn!(error = %e, "session ended with an error");
+    }
+    tracing::info!(mountpoint = %args.mountpoint.display(), "unmounted");
+    if let Err(e) = rt.block_on(client.logout()) {
+        warn!(error = e.chain(), "logout failed");
+    }
+    Ok(())
 }

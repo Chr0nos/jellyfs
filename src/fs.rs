@@ -1,0 +1,475 @@
+//! `impl fuser::Filesystem`.
+//!
+//! Callbacks never block on the network: when the answer is in the metadata
+//! cache they reply at once, otherwise they move the `Reply*` into a tokio
+//! task, which replies when the data arrives or when the per-operation
+//! deadline (`--read-timeout`) passes. Every reply object gets exactly one
+//! reply, errors included.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use fuser::{
+    BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, Filesystem,
+    FopenFlags, Generation, INodeNo, KernelConfig, LockOwner, OpenAccMode, OpenFlags, Owner,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tracing::{debug, trace, warn};
+
+use crate::meta_cache::{Child, MetaCache, MetaError, Node};
+use crate::tree::{EntryKind, ROOT_INO};
+
+/// `st_blksize` reported for files.
+pub const FILE_BLKSIZE: u32 = 131_072;
+
+#[derive(Debug, Clone)]
+pub struct FsConfig {
+    pub uid: u32,
+    pub gid: u32,
+    /// Fallback time for nodes without `DateCreated`.
+    pub mount_time: SystemTime,
+    /// Overall deadline of one operation.
+    pub op_timeout: Duration,
+    /// Block size of the data cache, used as the kernel read-ahead.
+    pub block_size: u32,
+}
+
+/// Per-open-file state (read-ahead tracking comes with the block cache).
+#[derive(Debug, Clone)]
+struct OpenFile {
+    #[allow(dead_code)]
+    ino: u64,
+}
+
+pub struct Inner {
+    pub meta: MetaCache,
+    cfg: FsConfig,
+    handles: Mutex<HashMap<u64, OpenFile>>,
+    next_fh: AtomicU64,
+}
+
+pub struct JellyFs {
+    inner: Arc<Inner>,
+    rt: Handle,
+    destroyed: Arc<Notify>,
+}
+
+impl JellyFs {
+    /// `destroyed` is notified when the kernel ends the session (unmount).
+    pub fn new(meta: MetaCache, cfg: FsConfig, rt: Handle, destroyed: Arc<Notify>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                meta,
+                cfg,
+                handles: Mutex::new(HashMap::new()),
+                next_fh: AtomicU64::new(1),
+            }),
+            rt,
+            destroyed,
+        }
+    }
+}
+
+impl Inner {
+    fn attr(&self, ino: u64, node: &Node) -> FileAttr {
+        let t = node.mtime.unwrap_or(self.cfg.mount_time);
+        let (kind, perm, nlink, size, blksize) = match &node.kind {
+            EntryKind::Dir(_) => (FileType::Directory, 0o555, 2, 0, 4096),
+            EntryKind::File(f) => (FileType::RegularFile, 0o444, 1, f.size, FILE_BLKSIZE),
+        };
+        FileAttr {
+            ino: INodeNo(ino),
+            size,
+            blocks: size.div_ceil(512),
+            atime: t,
+            mtime: t,
+            ctime: t,
+            crtime: t,
+            kind,
+            perm,
+            nlink,
+            uid: self.cfg.uid,
+            gid: self.cfg.gid,
+            rdev: 0,
+            blksize,
+            flags: 0,
+        }
+    }
+
+    fn ttl(&self) -> Duration {
+        self.meta.ttl()
+    }
+
+    /// Load `ino`'s listing within the operation deadline.
+    async fn ensure_loaded(&self, ino: u64) -> Result<(), Errno> {
+        match tokio::time::timeout(self.cfg.op_timeout, self.meta.ensure_loaded(ino)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                log_meta_error(ino, &e);
+                Err(Errno::from_i32(e.errno()))
+            }
+            Err(_) => {
+                warn!(ino, "folder load timed out");
+                Err(Errno::EIO)
+            }
+        }
+    }
+
+    fn reply_lookup(&self, res: Result<(u64, Node), MetaError>, reply: ReplyEntry) {
+        match res {
+            Ok((ino, node)) => reply.entry(&self.ttl(), &self.attr(ino, &node), Generation(0)),
+            Err(e) => reply.error(Errno::from_i32(e.errno())),
+        }
+    }
+
+    fn reply_readdir(&self, ino: u64, children: &[Child], offset: u64, mut reply: ReplyDirectory) {
+        let parent = self.meta.node(ino).map(|n| n.parent).unwrap_or(ROOT_INO);
+        let dots = [
+            (ino, FileType::Directory, "."),
+            (parent, FileType::Directory, ".."),
+        ];
+        let all = dots.into_iter().chain(children.iter().map(|c| {
+            let kind = if c.is_dir {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            };
+            (c.ino, kind, c.name.as_str())
+        }));
+        for (i, (child, kind, name)) in all.enumerate().skip(offset as usize) {
+            if reply.add(INodeNo(child), i as u64 + 1, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+}
+
+fn log_meta_error(ino: u64, e: &MetaError) {
+    match e {
+        MetaError::Api(api) => warn!(ino, error = api.chain(), "folder load failed"),
+        other => debug!(ino, error = %other, "folder load"),
+    }
+}
+
+impl Filesystem for JellyFs {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if let Err(max) = config.set_max_readahead(self.inner.cfg.block_size) {
+            let _ = config.set_max_readahead(max);
+        }
+        Ok(())
+    }
+
+    fn destroy(&self) {
+        self.destroyed.notify_one();
+    }
+
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        trace!(parent = parent.0, ?name, "lookup");
+        let Some(name) = name.to_str().map(str::to_owned) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if let Some(res) = self.inner.meta.cached_lookup(parent.0, &name) {
+            self.inner.reply_lookup(res, reply);
+            return;
+        }
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            match inner.ensure_loaded(parent.0).await {
+                Ok(()) => {
+                    let res = inner
+                        .meta
+                        .cached_lookup(parent.0, &name)
+                        .unwrap_or(Err(MetaError::NotFound));
+                    inner.reply_lookup(res, reply);
+                }
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        trace!(ino = ino.0, "getattr");
+        match self.inner.meta.node(ino.0) {
+            Some(node) => reply.attr(&self.inner.ttl(), &self.inner.attr(ino.0, &node)),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        reply: ReplyDirectory,
+    ) {
+        trace!(ino = ino.0, offset, "readdir");
+        match self.inner.meta.cached_children(ino.0) {
+            Some(Ok(children)) => {
+                self.inner.reply_readdir(ino.0, &children, offset, reply);
+                return;
+            }
+            Some(Err(e)) => {
+                reply.error(Errno::from_i32(e.errno()));
+                return;
+            }
+            None => {}
+        }
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            match inner.ensure_loaded(ino.0).await {
+                Ok(()) => match inner.meta.cached_children(ino.0) {
+                    Some(Ok(children)) => inner.reply_readdir(ino.0, &children, offset, reply),
+                    Some(Err(e)) => reply.error(Errno::from_i32(e.errno())),
+                    None => reply.error(Errno::EIO),
+                },
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid_on_truncate: bool,
+        reply: ReplyOpen,
+    ) {
+        trace!(ino = ino.0, flags = flags.0, "open");
+        if flags.acc_mode() != OpenAccMode::O_RDONLY || flags.0 & libc::O_TRUNC != 0 {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        match self.inner.meta.node(ino.0) {
+            None => reply.error(Errno::ENOENT),
+            Some(n) if n.is_dir() => reply.error(Errno::EISDIR),
+            Some(_) => {
+                let fh = self.inner.next_fh.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut h) = self.inner.handles.lock() {
+                    h.insert(fh, OpenFile { ino: ino.0 });
+                }
+                reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE);
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        trace!(ino = ino.0, fh = fh.0, offset, size, "read");
+        reply.error(Errno::ENOSYS);
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        trace!(fh = fh.0, "release");
+        if let Ok(mut h) = self.inner.handles.lock() {
+            h.remove(&fh.0);
+        }
+        reply.ok();
+    }
+
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let files = self.inner.meta.node_count() as u64;
+        reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096);
+    }
+
+    // --- every write operation: read-only filesystem ---
+
+    fn setattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        _size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn mknod(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _rdev: u32,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn mkdir(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn unlink(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn rmdir(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn symlink(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _link_name: &OsStr,
+        _target: &Path,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn rename(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        _flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn link(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        _data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn create(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn setxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn fallocate(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        _length: u64,
+        _mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn copy_file_range(
+        &self,
+        _req: &Request,
+        _ino_in: INodeNo,
+        _fh_in: FileHandle,
+        _offset_in: u64,
+        _ino_out: INodeNo,
+        _fh_out: FileHandle,
+        _offset_out: u64,
+        _len: u64,
+        _flags: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        reply.error(Errno::EROFS);
+    }
+}
