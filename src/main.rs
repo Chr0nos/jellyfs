@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, MountArgs, TreeArgs};
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
-use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, load_children};
+use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, ListingOptions, load_children};
 use jellyfs::{daemon, password, state};
 
 /// Serve allocations of 1 MiB and more (cache blocks, HTTP bodies) with their
@@ -192,7 +192,7 @@ struct Walked {
 fn walk(
     client: Arc<JellyfinClient>,
     dir: DirKind,
-    filter: Arc<Vec<String>>,
+    filter: Arc<ListingOptions>,
     levels: Option<usize>,
     sem: Arc<Semaphore>,
 ) -> BoxFuture<'static, Result<Vec<Walked>, ApiError>> {
@@ -290,7 +290,10 @@ async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
     client.public_info().await?;
     client.login().await?;
     let client = Arc::new(client);
-    let filter = Arc::new(args.libraries.clone());
+    let filter = Arc::new(ListingOptions {
+        libraries: args.libraries.clone(),
+        naming: args.naming.naming(),
+    });
     let result = walk(
         client.clone(),
         DirKind::Root,
@@ -382,7 +385,10 @@ fn mount(
     let client = Arc::new(client);
     let meta = MetaCache::new(
         client.clone(),
-        args.libraries.clone(),
+        ListingOptions {
+            libraries: args.libraries.clone(),
+            naming: args.naming.naming(),
+        },
         Duration::from_secs(args.metadata_ttl),
     );
     // SAFETY: getuid/getgid cannot fail.

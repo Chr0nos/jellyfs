@@ -13,7 +13,7 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::jellyfin::{ApiError, JellyfinClient};
-use crate::tree::{DirKind, Entry, EntryKind, InodeTable, ROOT_INO, load_children};
+use crate::tree::{DirKind, Entry, EntryKind, InodeTable, ListingOptions, ROOT_INO, load_children};
 
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -75,7 +75,7 @@ pub type Cached<T> = Option<Result<T, MetaError>>;
 
 pub struct MetaCache {
     client: Arc<JellyfinClient>,
-    library_filter: Vec<String>,
+    listing: ListingOptions,
     ttl: Duration,
     state: RwLock<State>,
     /// One async mutex per folder being loaded (request deduplication).
@@ -83,7 +83,7 @@ pub struct MetaCache {
 }
 
 impl MetaCache {
-    pub fn new(client: Arc<JellyfinClient>, library_filter: Vec<String>, ttl: Duration) -> Self {
+    pub fn new(client: Arc<JellyfinClient>, listing: ListingOptions, ttl: Duration) -> Self {
         let mut state = State::default();
         state.nodes.insert(
             ROOT_INO,
@@ -96,7 +96,7 @@ impl MetaCache {
         );
         Self {
             client,
-            library_filter,
+            listing,
             ttl,
             state: RwLock::new(state),
             loading: Mutex::new(HashMap::new()),
@@ -176,7 +176,7 @@ impl MetaCache {
             }
         };
         let started = Instant::now();
-        match load_children(&self.client, &dir, &self.library_filter).await {
+        match load_children(&self.client, &dir, &self.listing).await {
             Ok(entries) => {
                 debug!(
                     ino,

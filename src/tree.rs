@@ -22,6 +22,25 @@ pub const NAME_MAX: usize = 255;
 // ---------------------------------------------------------------------------
 // Node model
 
+/// How folders and files are named.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Naming {
+    /// Built from Jellyfin's metadata: `Title (Year)`, `S01`, `S01E02 - Title`.
+    #[default]
+    Jellyfin,
+    /// The names of the folders and files on the server's disk (from `Path`),
+    /// falling back to [`Naming::Jellyfin`] for items without a path.
+    Original,
+}
+
+/// What a listing shows: the libraries kept at the root, and the naming.
+#[derive(Debug, Clone, Default)]
+pub struct ListingOptions {
+    /// Library names or ids to keep at the root; empty keeps them all.
+    pub libraries: Vec<String>,
+    pub naming: Naming,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryKind {
     Movies,
@@ -277,6 +296,69 @@ pub fn titled_name(item: &BaseItem) -> String {
     }
 }
 
+/// Last component of a server path (`/` or `\\` separated), if not empty.
+fn basename(path: &str) -> Option<&str> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|b| !b.is_empty())
+}
+
+/// Folder that holds a server path: `/a/b/c.mkv` → `/a/b`.
+fn parent_dir(path: &str) -> Option<&str> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit_once(['/', '\\'])
+        .map(|(dir, _)| dir)
+        .filter(|d| !d.is_empty())
+}
+
+/// Split a file name into stem and a usable extension.
+fn split_ext(file: &str) -> (String, Option<String>) {
+    match file.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => match valid_ext(ext) {
+            Some(ext) => (stem.to_string(), Some(ext)),
+            None => (file.to_string(), None),
+        },
+        _ => (file.to_string(), None),
+    }
+}
+
+/// Name of the item's own folder or file on disk, for items that exist there.
+fn original_name(item: &BaseItem) -> Option<String> {
+    if is_virtual(item) {
+        return None;
+    }
+    basename(item.path.as_deref()?).map(str::to_string)
+}
+
+/// Folder name of a movie under [`Naming::Original`]: the folder holding its
+/// file, unless other movies of the listing share that folder (loose files),
+/// then the file name without its extension.
+fn original_movie_name(item: &BaseItem, shared_dirs: &HashSet<String>) -> Option<String> {
+    let path = item.path.as_deref()?;
+    match parent_dir(path) {
+        Some(dir) if !shared_dirs.contains(dir) => basename(dir).map(str::to_string),
+        _ => basename(path).map(|f| split_ext(f).0),
+    }
+}
+
+/// Parent folders holding the files of more than one movie in `items`.
+fn shared_movie_dirs(items: &[BaseItem]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut shared = HashSet::new();
+    for item in items {
+        if item.item_type != Some(ItemKind::Movie) {
+            continue;
+        }
+        if let Some(dir) = item.path.as_deref().and_then(parent_dir)
+            && !seen.insert(dir.to_string())
+        {
+            shared.insert(dir.to_string());
+        }
+    }
+    shared
+}
+
 /// `S{IndexNumber:02}` (`S00` for specials), else Jellyfin's `{Name}`.
 pub fn season_name(item: &BaseItem) -> String {
     match item.index_number {
@@ -311,7 +393,8 @@ fn usable_sources(item: &BaseItem) -> Vec<&MediaSource> {
 
 /// One file candidate per usable source. With one source the stem is `base`;
 /// with several, `base - {MediaSource.Name}` (fallback `base - v{n}`).
-fn file_candidates(item: &BaseItem, base: &str) -> Vec<Candidate> {
+/// Under [`Naming::Original`], a source with a path is named after its file.
+fn file_candidates(item: &BaseItem, base: &str, naming: Naming) -> Vec<Candidate> {
     let sources = usable_sources(item);
     let several = sources.len() > 1;
     let mtime = parse_date(item.date_created.as_deref());
@@ -320,17 +403,17 @@ fn file_candidates(item: &BaseItem, base: &str) -> Vec<Candidate> {
         .enumerate()
         .filter_map(|(i, ms)| {
             let ms_id = ms.id.clone()?;
-            let stem = if several {
-                match ms.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                    Some(n) => format!("{base} - {n}"),
-                    None => format!("{base} - v{}", i + 1),
-                }
-            } else {
-                base.to_string()
+            let original = (naming == Naming::Original)
+                .then(|| ms.path.as_deref().and_then(basename))
+                .flatten()
+                .map(split_ext);
+            let (stem, ext) = match original {
+                Some(name) => name,
+                None => (generated_stem(several, ms, base, i), source_ext(ms)),
             };
             Some(Candidate {
                 stem,
-                ext: source_ext(ms),
+                ext,
                 sort_name: sort_name(item),
                 id: item.id.clone(),
                 key: format!("{}:{ms_id}", item.id),
@@ -343,6 +426,17 @@ fn file_candidates(item: &BaseItem, base: &str) -> Vec<Candidate> {
             })
         })
         .collect()
+}
+
+/// Stem of a source's file under [`Naming::Jellyfin`].
+fn generated_stem(several: bool, ms: &MediaSource, base: &str, i: usize) -> String {
+    if !several {
+        return base.to_string();
+    }
+    match ms.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{base} - {n}"),
+        None => format!("{base} - v{}", i + 1),
+    }
 }
 
 fn dir_candidate(item: &BaseItem, stem: String, kind: DirKind) -> Candidate {
@@ -359,11 +453,28 @@ fn dir_candidate(item: &BaseItem, stem: String, kind: DirKind) -> Candidate {
 
 /// What the listing an item comes from knows.
 #[derive(Debug, Clone, Copy)]
-struct ListingCtx {
+struct ListingCtx<'a> {
     /// Index of the season being listed (for episodes without one).
     season_index: Option<i32>,
     /// Whether the items were fetched with their media sources.
     sources_loaded: bool,
+    naming: Naming,
+    /// Folders shared by several movies of the listing ([`Naming::Original`]).
+    shared_dirs: &'a HashSet<String>,
+}
+
+impl ListingCtx<'_> {
+    fn original(&self) -> bool {
+        self.naming == Naming::Original
+    }
+
+    /// The item's name on disk under [`Naming::Original`], else `generated`.
+    fn dir_name(&self, item: &BaseItem, generated: String) -> String {
+        self.original()
+            .then(|| original_name(item))
+            .flatten()
+            .unwrap_or(generated)
+    }
 }
 
 /// Candidates for one item listed in a folder. Missing (virtual) items that
@@ -371,14 +482,20 @@ struct ListingCtx {
 /// creates them for real episodes that sit outside a season folder.
 fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
     let season_index = ctx.season_index;
+    let naming = ctx.naming;
     match item.item_type.unwrap_or(ItemKind::Other) {
         ItemKind::Movie => {
             if is_virtual(item) || (ctx.sources_loaded && usable_sources(item).is_empty()) {
                 return Vec::new();
             }
+            let name = ctx
+                .original()
+                .then(|| original_movie_name(item, ctx.shared_dirs))
+                .flatten()
+                .unwrap_or_else(|| titled_name(item));
             vec![dir_candidate(
                 item,
-                titled_name(item),
+                name,
                 DirKind::Movie {
                     item: Arc::new(item.clone()),
                     sources_loaded: ctx.sources_loaded,
@@ -387,25 +504,25 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
         }
         ItemKind::Show => vec![dir_candidate(
             item,
-            titled_name(item),
+            ctx.dir_name(item, titled_name(item)),
             DirKind::Show {
                 id: item.id.clone(),
             },
         )],
         ItemKind::Season => vec![dir_candidate(
             item,
-            season_name(item),
+            ctx.dir_name(item, season_name(item)),
             DirKind::Season {
                 id: item.id.clone(),
                 index: item.index_number,
             },
         )],
         ItemKind::Episode if !is_virtual(item) => {
-            file_candidates(item, &episode_stem(item, season_index))
+            file_candidates(item, &episode_stem(item, season_index), naming)
         }
         ItemKind::Folder | ItemKind::CollectionFolder => vec![dir_candidate(
             item,
-            item.name.clone(),
+            ctx.dir_name(item, item.name.clone()),
             DirKind::Folder {
                 id: item.id.clone(),
             },
@@ -416,13 +533,13 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
         // is browsed as-is rather than hidden with its contents.
         _ if item.is_folder => vec![dir_candidate(
             item,
-            item.name.clone(),
+            ctx.dir_name(item, item.name.clone()),
             DirKind::Folder {
                 id: item.id.clone(),
             },
         )],
         _ if !is_virtual(item) && item.media_type == Some(MediaType::Video) => {
-            file_candidates(item, &item.name)
+            file_candidates(item, &item.name, naming)
         }
         _ => Vec::new(),
     }
@@ -430,8 +547,8 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
 
 /// Entries of a movie folder (files from its media sources). Pure: a source
 /// without `Size` gets size 0 here; [`load_children`] probes it instead.
-pub fn movie_entries(item: &BaseItem) -> Vec<Entry> {
-    finalize(file_candidates(item, &titled_name(item)))
+pub fn movie_entries(item: &BaseItem, naming: Naming) -> Vec<Entry> {
+    finalize(file_candidates(item, &titled_name(item), naming))
 }
 
 /// Root entries: one folder per supported library, optionally filtered by
@@ -465,28 +582,47 @@ pub fn library_entries(views: &[BaseItem], filter: &[String]) -> Vec<Entry> {
 }
 
 /// Entries for items listed under a folder (pure; sizes must be known).
-pub fn entries_from_items(items: &[BaseItem], season_index: Option<i32>) -> Vec<Entry> {
+pub fn entries_from_items(
+    items: &[BaseItem],
+    season_index: Option<i32>,
+    naming: Naming,
+) -> Vec<Entry> {
+    finalize(candidates(items, season_index, true, naming))
+}
+
+/// Candidates for all items of one listing.
+fn candidates(
+    items: &[BaseItem],
+    season_index: Option<i32>,
+    sources_loaded: bool,
+    naming: Naming,
+) -> Vec<Candidate> {
+    let shared_dirs = match naming {
+        Naming::Original => shared_movie_dirs(items),
+        Naming::Jellyfin => HashSet::new(),
+    };
     let ctx = ListingCtx {
         season_index,
-        sources_loaded: true,
+        sources_loaded,
+        naming,
+        shared_dirs: &shared_dirs,
     };
-    let cands = items.iter().flat_map(|i| item_candidates(i, ctx)).collect();
-    finalize(cands)
+    items.iter().flat_map(|i| item_candidates(i, ctx)).collect()
 }
 
 // ---------------------------------------------------------------------------
 // Loading
 
-/// Fetch and name the children of `dir`. `library_filter` applies to the root.
+/// Fetch and name the children of `dir`. `opts.libraries` applies to the root.
 pub async fn load_children(
     client: &JellyfinClient,
     dir: &DirKind,
-    library_filter: &[String],
+    opts: &ListingOptions,
 ) -> Result<Vec<Entry>, ApiError> {
-    let (items, ctx) = match dir {
+    let (items, season_index, sources_loaded) = match dir {
         DirKind::Root => {
             let views = client.user_views().await?;
-            return Ok(library_entries(&views, library_filter));
+            return Ok(library_entries(&views, &opts.libraries));
         }
         DirKind::Movie {
             item,
@@ -499,7 +635,7 @@ pub async fn load_children(
                 fetched = client.item_with_sources(&item.id).await?;
                 &fetched
             };
-            let mut cands = file_candidates(item, &titled_name(item));
+            let mut cands = file_candidates(item, &titled_name(item), opts.naming);
             probe_missing_sizes(client, &mut cands).await;
             return Ok(finalize(cands));
         }
@@ -510,13 +646,7 @@ pub async fn load_children(
             // Movie libraries are listed without media sources (an order of
             // magnitude faster); each movie folder fetches its own.
             let items = client.items(id, Some(ItemKind::Movie), false).await?;
-            (
-                items,
-                ListingCtx {
-                    season_index: None,
-                    sources_loaded: false,
-                },
-            )
+            (items, None, false)
         }
         DirKind::Library {
             id,
@@ -524,13 +654,7 @@ pub async fn load_children(
         } => {
             // Shows have no media sources: the light query is enough.
             let items = client.items(id, Some(ItemKind::Show), false).await?;
-            (
-                items,
-                ListingCtx {
-                    season_index: None,
-                    sources_loaded: true,
-                },
-            )
+            (items, None, true)
         }
         DirKind::Library {
             id,
@@ -539,26 +663,14 @@ pub async fn load_children(
         | DirKind::Show { id }
         | DirKind::Folder { id } => {
             let items = client.items(id, None, true).await?;
-            (
-                items,
-                ListingCtx {
-                    season_index: None,
-                    sources_loaded: true,
-                },
-            )
+            (items, None, true)
         }
         DirKind::Season { id, index } => {
             let items = client.items(id, None, true).await?;
-            (
-                items,
-                ListingCtx {
-                    season_index: *index,
-                    sources_loaded: true,
-                },
-            )
+            (items, *index, true)
         }
     };
-    let mut cands: Vec<Candidate> = items.iter().flat_map(|i| item_candidates(i, ctx)).collect();
+    let mut cands = candidates(&items, season_index, sources_loaded, opts.naming);
     probe_missing_sizes(client, &mut cands).await;
     Ok(finalize(cands))
 }
@@ -773,10 +885,10 @@ mod tests {
         let mut m = item("m1", ItemKind::Movie, "Dune");
         m.production_year = Some(2021);
         m.media_sources = vec![src("s1", Some("dune"), "/x/Dune.2021.mkv", Some(100))];
-        let e = entries_from_items(&[m.clone()], None);
+        let e = entries_from_items(&[m.clone()], None, Naming::Jellyfin);
         assert_eq!(names(&e), ["Dune (2021)"]);
         assert_eq!(e[0].key, "m1");
-        let files = movie_entries(&m);
+        let files = movie_entries(&m, Naming::Jellyfin);
         assert_eq!(names(&files), ["Dune (2021).mkv"]);
         assert_eq!(files[0].key, "m1:s1");
         assert_eq!(files[0].size(), 100);
@@ -786,8 +898,11 @@ mod tests {
     fn movie_without_year() {
         let mut m = item("m1", ItemKind::Movie, "Alien");
         m.media_sources = vec![src("s1", None, "/x/a.mp4", Some(1))];
-        assert_eq!(names(&entries_from_items(&[m.clone()], None)), ["Alien"]);
-        assert_eq!(names(&movie_entries(&m)), ["Alien.mp4"]);
+        assert_eq!(
+            names(&entries_from_items(&[m.clone()], None, Naming::Jellyfin)),
+            ["Alien"]
+        );
+        assert_eq!(names(&movie_entries(&m, Naming::Jellyfin)), ["Alien.mp4"]);
     }
 
     #[test]
@@ -799,7 +914,7 @@ mod tests {
             src("s2", Some("Theatrical"), "/x/a2.mkv", Some(2)),
             src("s3", None, "/x/a3.avi", Some(3)),
         ];
-        let got = sorted_names(movie_entries(&m));
+        let got = sorted_names(movie_entries(&m, Naming::Jellyfin));
         assert_eq!(
             got,
             [
@@ -820,10 +935,10 @@ mod tests {
         s0.index_number = Some(0);
         let unknown = item("sx", ItemKind::Season, "Saison inconnue");
         assert_eq!(
-            names(&entries_from_items(&[s], None)),
+            names(&entries_from_items(&[s], None, Naming::Jellyfin)),
             ["The Expanse (2015)"]
         );
-        let e = entries_from_items(&[s1, s0, unknown], None);
+        let e = entries_from_items(&[s1, s0, unknown], None, Naming::Jellyfin);
         let got = sorted_names(e.clone());
         assert_eq!(got, ["S00", "S01", "Saison inconnue"]);
         let season = e.iter().find(|e| e.name == "S01").unwrap();
@@ -859,6 +974,7 @@ mod tests {
         let got = sorted_names(entries_from_items(
             &[e1, e9, nonum, noparent, multi],
             Some(2),
+            Naming::Jellyfin,
         ));
         assert_eq!(
             got,
@@ -893,8 +1009,140 @@ mod tests {
         let got = sorted_names(entries_from_items(
             &[f, v, audio, boxset, future, unknown_file],
             None,
+            Naming::Jellyfin,
         ));
         assert_eq!(got, ["Beach.MP4", "Future folder kind", "Holidays"]);
+    }
+
+    // --- original names ---
+
+    fn with_path(mut i: BaseItem, path: &str) -> BaseItem {
+        i.path = Some(path.into());
+        i
+    }
+
+    #[test]
+    fn original_names_for_shows_seasons_and_episodes() {
+        let o = Naming::Original;
+        let mut show = with_path(
+            item("s", ItemKind::Show, "2 Broke Girls"),
+            "/v/Series/2BG (2011)",
+        );
+        show.production_year = Some(2011);
+        assert_eq!(names(&entries_from_items(&[show], None, o)), ["2BG (2011)"]);
+
+        let mut s1 = with_path(
+            item("s1", ItemKind::Season, "Saison 1"),
+            "/v/Series/2BG/Season.1",
+        );
+        s1.index_number = Some(1);
+        // A virtual season has no folder of its own: generated name.
+        let mut s2 = with_path(item("s2", ItemKind::Season, "Saison 2"), "/v/Series/2BG");
+        s2.index_number = Some(2);
+        s2.location_type = Some(LocationType::Virtual);
+        let mut s3 = item("s3", ItemKind::Season, "Saison 3");
+        s3.index_number = Some(3);
+        assert_eq!(
+            sorted_names(entries_from_items(&[s1, s2, s3], None, o)),
+            ["S02", "S03", "Season.1"]
+        );
+
+        let mut ep = item("e", ItemKind::Episode, "Pilote");
+        ep.index_number = Some(1);
+        ep.media_sources = vec![src(
+            "m",
+            None,
+            "/v/Series/2BG/S01/2BG.S01E01.x265.mkv",
+            Some(1),
+        )];
+        let mut nopath = item("n", ItemKind::Episode, "Second");
+        nopath.index_number = Some(2);
+        let mut ms = src("m2", None, "", Some(1));
+        ms.path = None;
+        nopath.media_sources = vec![ms];
+        assert_eq!(
+            sorted_names(entries_from_items(&[ep, nopath], Some(1), o)),
+            ["2BG.S01E01.x265.mkv", "S01E02 - Second.mkv"]
+        );
+    }
+
+    #[test]
+    fn original_names_for_movies() {
+        let o = Naming::Original;
+        let own = with_path(
+            item("a", ItemKind::Movie, "(S)ex List"),
+            "/v/Movies/Whats your number/Whats your number.mkv",
+        );
+        // Two loose files in the same folder: named after their files.
+        let loose1 = with_path(
+            item("b", ItemKind::Movie, "Au plus profond"),
+            "/v/Docs/The Deepest Breath (2023).mkv",
+        );
+        let loose2 = with_path(
+            item("c", ItemKind::Movie, "Blackfish"),
+            "/v/Docs/Blackfish.mkv",
+        );
+        let nopath = item("d", ItemKind::Movie, "No path");
+        let ctx_items = [own.clone(), loose1, loose2, nopath].map(|mut m| {
+            m.media_sources = vec![src("x", None, "/x.mkv", Some(1))];
+            m
+        });
+        assert_eq!(
+            sorted_names(entries_from_items(&ctx_items, None, o)),
+            [
+                "Blackfish",
+                "No path",
+                "The Deepest Breath (2023)",
+                "Whats your number"
+            ]
+        );
+
+        let mut m = own;
+        m.media_sources = vec![
+            src(
+                "m1",
+                Some("Director's Cut"),
+                "/v/Movies/W/W - DC.mkv",
+                Some(1),
+            ),
+            src(
+                "m2",
+                Some("Theatrical"),
+                "/v/Movies/W/W.Theatrical.m2ts",
+                Some(1),
+            ),
+        ];
+        assert_eq!(
+            sorted_names(movie_entries(&m, o)),
+            ["W - DC.mkv", "W.Theatrical.m2ts"]
+        );
+        // The default naming is unchanged.
+        assert_eq!(
+            sorted_names(movie_entries(&m, Naming::Jellyfin)),
+            [
+                "(S)ex List - Director's Cut.mkv",
+                "(S)ex List - Theatrical.m2ts"
+            ]
+        );
+    }
+
+    #[test]
+    fn original_names_for_folders_and_paths() {
+        let f = with_path(
+            item("f", ItemKind::Folder, "Holidays"),
+            "D:\\Videos\\Vacances 2019\\",
+        );
+        assert_eq!(
+            names(&entries_from_items(&[f], None, Naming::Original)),
+            ["Vacances 2019"]
+        );
+        assert_eq!(basename("/a/b/"), Some("b"));
+        assert_eq!(basename("/"), None);
+        assert_eq!(parent_dir("/a/b.mkv"), Some("/a"));
+        assert_eq!(parent_dir("b.mkv"), None);
+        assert_eq!(split_ext("a.b.mkv"), ("a.b".into(), Some("mkv".into())));
+        assert_eq!(split_ext(".hidden"), (".hidden".into(), None));
+        assert_eq!(split_ext("Movie 1.5 beta"), ("Movie 1.5 beta".into(), None));
     }
 
     // --- filtering ---
@@ -908,12 +1156,15 @@ mod tests {
         let mut rs = src("rs", None, "http://x/y.strm", Some(1));
         rs.protocol = Some(MediaProtocol::Other);
         remote.media_sources = vec![rs];
-        assert!(entries_from_items(&[virt, remote], None).is_empty());
+        assert!(entries_from_items(&[virt, remote], None, Naming::Jellyfin).is_empty());
         // A virtual season is kept: it can hold real episodes.
         let mut vs = item("vs", ItemKind::Season, "Saison 1");
         vs.location_type = Some(LocationType::Virtual);
         vs.index_number = Some(1);
-        assert_eq!(names(&entries_from_items(&[vs], None)), ["S01"]);
+        assert_eq!(
+            names(&entries_from_items(&[vs], None, Naming::Jellyfin)),
+            ["S01"]
+        );
     }
 
     #[test]
@@ -923,7 +1174,7 @@ mod tests {
         http.protocol = Some(MediaProtocol::Other);
         m.media_sources = vec![src("f", Some("disk"), "/a.mkv", Some(1)), http];
         // Only one usable source left: single-source naming.
-        assert_eq!(names(&movie_entries(&m)), ["Mixed.mkv"]);
+        assert_eq!(names(&movie_entries(&m, Naming::Jellyfin)), ["Mixed.mkv"]);
     }
 
     // --- extensions ---
@@ -981,8 +1232,8 @@ mod tests {
         let a = mk("b-id", "same");
         let b = mk("a-id", "same");
         let c = mk("c-id", "aaa");
-        let e1 = entries_from_items(&[a.clone(), b.clone(), c.clone()], None);
-        let e2 = entries_from_items(&[c, b, a], None);
+        let e1 = entries_from_items(&[a.clone(), b.clone(), c.clone()], None, Naming::Jellyfin);
+        let e2 = entries_from_items(&[c, b, a], None, Naming::Jellyfin);
         let pairs = |e: &[Entry]| {
             e.iter()
                 .map(|e| (e.key.clone(), e.name.clone()))
@@ -1008,7 +1259,7 @@ mod tests {
         let mut c = item("3", ItemKind::Folder, "X");
         c.sort_name = Some("c".into());
         assert_eq!(
-            names(&entries_from_items(&[a, b, c], None)),
+            names(&entries_from_items(&[a, b, c], None, Naming::Jellyfin)),
             ["X (2)", "X", "X (3)"]
         );
     }
@@ -1017,7 +1268,7 @@ mod tests {
     fn mtime_parsed() {
         let mut m = item("m", ItemKind::Movie, "M");
         m.media_sources = vec![src("s", None, "/a.mkv", Some(1))];
-        let e = movie_entries(&m);
+        let e = movie_entries(&m, Naming::Jellyfin);
         let t = e[0].mtime.unwrap();
         let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
         assert_eq!(secs, 1_651_762_377);
@@ -1037,13 +1288,13 @@ mod tests {
         let items = fixture("movies.json");
         assert_eq!(items.len(), 4);
         // The remote (.strm) movie is skipped; the one without Size is kept.
-        let e = entries_from_items(&items, None);
+        let e = entries_from_items(&items, None, Naming::Jellyfin);
         let got: Vec<&str> = names(&e);
         assert_eq!(got.len(), 3, "{got:?}");
         assert!(got.contains(&"Example Hero (2012)"));
         assert!(!got.iter().any(|n| n.starts_with("Sample Three")));
         let hero = items.iter().find(|i| i.name == "Example Hero").unwrap();
-        let files = sorted_names(movie_entries(hero));
+        let files = sorted_names(movie_entries(hero, Naming::Jellyfin));
         assert_eq!(
             files,
             [
@@ -1059,12 +1310,12 @@ mod tests {
     fn fixture_episodes_and_seasons() {
         let eps = fixture("episodes.json");
         assert_eq!(eps.len(), 3);
-        let e = entries_from_items(&eps, Some(1));
+        let e = entries_from_items(&eps, Some(1), Naming::Jellyfin);
         assert_eq!(
             names(&e),
             ["S01E01 - Pilot.mkv", "S01E02 - Second Episode.mkv"]
         );
-        let seasons = entries_from_items(&fixture("seasons.json"), None);
+        let seasons = entries_from_items(&fixture("seasons.json"), None, Naming::Jellyfin);
         assert_eq!(seasons.len(), 6);
         assert_eq!(seasons[0].name, "S01");
     }

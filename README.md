@@ -125,6 +125,16 @@ whole mount, including a plain `ls` in another terminal. So:
 folder get ` (2)`, ` (3)`… before the extension. Inodes are stable hashes of the Jellyfin ids,
 so a file keeps the same inode across mounts.
 
+With `--original-names` (on `mount` and `tree`), folders and files take the names they have on
+the server's disk, from Jellyfin's `Path`: `2.Broke.Girls.2011.S01E01.MULTi.1080p.mkv` rather
+than `S01E01 - Pilot.mkv`. The layout stays the same (library, then one folder per movie or
+series, then seasons), so:
+
+- each movie still gets its own folder, named after the folder that holds its file; when several
+  movies of a library share that folder (loose files), each is named after its file instead;
+- libraries keep their Jellyfin names, since a library can span several folders;
+- items without a path on disk (virtual seasons, sources without a path) keep the default name.
+
 Mixed libraries are shown by item type: movies as movie folders, series with the TV naming,
 plain folders as they are, other videos as `{Name}.{ext}`.
 
@@ -330,6 +340,7 @@ Shared by every command:
 | `-d`, `--detach` | off | Run in the background once the mount is live (default: foreground) |
 | `--allow-other` | off | Let other users read the mount (needs `user_allow_other`) |
 | `--library <NAME>` | all | Only expose this library, by name or id; repeatable |
+| `--original-names` | off | Name folders and files as on the server's disk (see [Naming rules](#naming-rules)) |
 | `--read-endpoint <stream\|download>` | `stream` | `/Videos/{id}/stream?static=true` or `/Items/{id}/Download` |
 | `--metadata-ttl <S>` | `300` | How long a folder listing stays cached |
 | `--block-size <SIZE>` | `4MiB` | Block cache unit, 4 KiB to 64 MiB (`8M`, `1MiB`; plain number = KiB) |
@@ -337,7 +348,7 @@ Shared by every command:
 | `--readahead <N>` | `2` | Blocks fetched ahead on sequential reads |
 | `--max-fetches <N>` | `8` | Concurrent downloads |
 
-`tree` only: `--depth <N>`, `--library <NAME>` (repeatable).
+`tree` only: `--depth <N>`, `--library <NAME>` (repeatable), `--original-names`.
 
 `--log-level` applies to jellyfs only, with dependencies kept at `warn`. `RUST_LOG` is used as-is
 when `--log-level` is absent. At `debug`, each HTTP request is logged (method, path, status,

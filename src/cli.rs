@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::Url;
 
+use crate::tree::Naming;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "jellyfs",
@@ -98,6 +100,9 @@ pub struct MountArgs {
     #[arg(long = "library")]
     pub libraries: Vec<String>,
 
+    #[command(flatten)]
+    pub naming: NamingArgs,
+
     /// Route used to read file bytes.
     #[arg(long, value_enum, default_value_t = ReadEndpoint::Stream)]
     pub read_endpoint: ReadEndpoint,
@@ -141,6 +146,27 @@ pub struct TreeArgs {
     /// Only print this library (name or id). Repeatable.
     #[arg(long = "library")]
     pub libraries: Vec<String>,
+
+    #[command(flatten)]
+    pub naming: NamingArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct NamingArgs {
+    /// Name folders and files as they are on the server's disk instead of
+    /// from Jellyfin's metadata (libraries keep their Jellyfin names).
+    #[arg(long)]
+    pub original_names: bool,
+}
+
+impl NamingArgs {
+    pub fn naming(&self) -> Naming {
+        if self.original_names {
+            Naming::Original
+        } else {
+            Naming::Jellyfin
+        }
+    }
 }
 
 const KIB: u64 = 1024;

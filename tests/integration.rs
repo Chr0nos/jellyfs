@@ -374,7 +374,7 @@ async fn persistent_401_is_eacces() {
 
 #[tokio::test]
 async fn missing_size_is_probed_or_dropped() {
-    use jellyfs::tree::{DirKind, EntryKind, load_children};
+    use jellyfs::tree::{DirKind, EntryKind, ListingOptions, load_children};
     let server = MockServer::start().await;
     let c = logged_in(&server, 500).await;
     let mut a = movie(1);
@@ -416,7 +416,9 @@ async fn missing_size_is_probed_or_dropped() {
         id: "season".into(),
         index: Some(1),
     };
-    let entries = load_children(&c, &dir, &[]).await.unwrap();
+    let entries = load_children(&c, &dir, &ListingOptions::default())
+        .await
+        .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "S01E01 - Movie 1.mkv");
     assert!(matches!(&entries[0].kind, EntryKind::File(f) if f.size == 123456));
@@ -425,7 +427,7 @@ async fn missing_size_is_probed_or_dropped() {
 #[tokio::test]
 async fn movie_folder_probes_missing_sizes() {
     use jellyfs::jellyfin::model::BaseItem;
-    use jellyfs::tree::{DirKind, EntryKind, load_children};
+    use jellyfs::tree::{DirKind, EntryKind, ListingOptions, load_children};
     use std::sync::Arc;
     let server = MockServer::start().await;
     let c = logged_in(&server, 500).await;
@@ -461,7 +463,9 @@ async fn movie_folder_probes_missing_sizes() {
         item: Arc::new(item),
         sources_loaded: true,
     };
-    let entries = load_children(&c, &dir, &[]).await.unwrap();
+    let entries = load_children(&c, &dir, &ListingOptions::default())
+        .await
+        .unwrap();
     let got: Vec<_> = entries
         .iter()
         .map(|e| match &e.kind {
@@ -718,7 +722,7 @@ async fn mismatched_content_range_is_rejected() {
 
 #[tokio::test]
 async fn movie_library_lists_light_then_fetches_sources() {
-    use jellyfs::tree::{DirKind, EntryKind, LibraryKind, load_children};
+    use jellyfs::tree::{DirKind, EntryKind, LibraryKind, ListingOptions, load_children};
     let server = MockServer::start().await;
     let c = logged_in(&server, 500).await;
     let light = serde_json::json!({
@@ -753,13 +757,17 @@ async fn movie_library_lists_light_then_fetches_sources() {
         id: "lib".into(),
         kind: LibraryKind::Movies,
     };
-    let movies = load_children(&c, &lib, &[]).await.unwrap();
+    let movies = load_children(&c, &lib, &ListingOptions::default())
+        .await
+        .unwrap();
     assert_eq!(movies.len(), 1);
     assert_eq!(movies[0].name, "Dune (2021)");
     let EntryKind::Dir(dir) = &movies[0].kind else {
         panic!("not a dir")
     };
-    let files = load_children(&c, dir, &[]).await.unwrap();
+    let files = load_children(&c, dir, &ListingOptions::default())
+        .await
+        .unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, "Dune (2021).mkv");
     assert_eq!(files[0].size(), 42);
