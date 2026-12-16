@@ -1,5 +1,5 @@
 //! Serde structs for the Jellyfin API, limited to the fields jellyfs reads.
-//! Checked against `docs/openapi.json` (Jellyfin 12.4.0).
+//! Checked against the OpenAPI spec of Jellyfin 12.4.0 (`<server>/api-docs/openapi.json`).
 
 use serde::Deserialize;
 
@@ -79,7 +79,7 @@ pub struct MediaSource {
     pub protocol: Option<MediaProtocol>,
 }
 
-// Enums from docs/openapi.json, limited to the values jellyfs acts on. Any
+// Enums from the Jellyfin OpenAPI spec, limited to the values jellyfs acts on. Any
 // other value (including one a newer server adds) parses as `Other`.
 
 /// `BaseItemKind`.

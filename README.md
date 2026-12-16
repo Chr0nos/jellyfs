@@ -340,9 +340,6 @@ duration); at `trace`, each FUSE operation.
 jellyfs/
 ├── Cargo.toml
 ├── README.md
-├── docs/
-│   ├── openapi.json        # the server's OpenAPI spec (12.4.0), the API source of truth
-│   └── NOTES.md            # differences found against the spec, decisions, test results
 ├── src/
 │   ├── main.rs             # binary: logging setup, password, runtime, command dispatch
 │   ├── lib.rs              # library root: everything below is testable without the binary
@@ -382,9 +379,6 @@ main.rs ──► cli, password, state ──► jellyfin::client ──► jell
   fake server.
 - **`jellyfin/`** is the only module that speaks HTTP. The rest of the code sees typed results
   and `ApiError`.
-- **`docs/openapi.json`** is the reference for every endpoint, parameter and field used.
-  When it disagrees with the design spec, the OpenAPI wins and the difference goes into
-  `docs/NOTES.md`.
 
 ## Development
 
@@ -425,7 +419,7 @@ is safe to share.
 
 | Milestone | Content | Status |
 | --- | --- | --- |
-| M0 Foundation | CLI, password input, logging, OpenAPI copy, `jellyfs check` | done |
+| M0 Foundation | CLI, password input, logging, `jellyfs check` | done |
 | M1 Client and model | pagination, item queries, tree building and naming, `jellyfs tree` | done |
 | M2 Mounted tree | `lookup`, `getattr`, `readdir`, `open`, `statfs`, metadata cache; `ls -R` works | done |
 | M3 Direct reads | `read` with one `Range` request per call; choose the default read route | done |
