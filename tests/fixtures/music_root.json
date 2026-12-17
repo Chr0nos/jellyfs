@@ -1,0 +1,71 @@
+{
+  "Items": [
+    {
+      "Name": "Example Band",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000201",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "SortName": "example band",
+      "Path": "/media/music/Example Band",
+      "ChannelId": null,
+      "IsFolder": true,
+      "Type": "MusicArtist",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Unknown"
+    },
+    {
+      "Name": "Sample Artist",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000202",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "SortName": "sample artist",
+      "Path": "/media/music/Sample Artist",
+      "ChannelId": null,
+      "IsFolder": true,
+      "Type": "MusicArtist",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Unknown"
+    },
+    {
+      "Name": "Example Soundtrack",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000203",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "SortName": "example soundtrack",
+      "Path": "/media/music/Example Soundtrack",
+      "ChannelId": null,
+      "IsFolder": true,
+      "Type": "MusicAlbum",
+      "ProductionYear": 2021,
+      "AlbumArtist": "Example Composer",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Unknown"
+    }
+  ],
+  "TotalRecordCount": 3,
+  "StartIndex": 0
+}

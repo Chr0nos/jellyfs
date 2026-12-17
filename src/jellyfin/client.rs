@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::cli::ReadEndpoint;
 
 use super::model::{
-    AuthenticationResult, BaseItem, ItemKind, QueryResult, SystemInfo, major_version,
+    AuthenticationResult, BaseItem, ItemKind, MediaKind, QueryResult, SystemInfo, major_version,
 };
 
 pub const CLIENT_NAME: &str = "jellyfs";
@@ -550,6 +550,7 @@ impl JellyfinClient {
     pub async fn read_range(
         &self,
         route: ReadEndpoint,
+        media: MediaKind,
         item_id: &str,
         media_source_id: &str,
         start: u64,
@@ -557,7 +558,7 @@ impl JellyfinClient {
     ) -> Result<Bytes, ApiError> {
         let (path, query): (String, Vec<(&str, &str)>) = match route {
             ReadEndpoint::Stream => (
-                format!("/Videos/{item_id}/stream"),
+                stream_path(media, item_id),
                 vec![("static", "true"), ("mediaSourceId", media_source_id)],
             ),
             ReadEndpoint::Download => (format!("/Items/{media_source_id}/Download"), vec![]),
@@ -632,8 +633,13 @@ impl JellyfinClient {
 
     /// Size of a media source from a `Range: bytes=0-0` request on the stream
     /// route, read from `Content-Range`. The body is not read.
-    pub async fn probe_size(&self, item_id: &str, media_source_id: &str) -> Result<u64, ApiError> {
-        let path = format!("/Videos/{item_id}/stream");
+    pub async fn probe_size(
+        &self,
+        media: MediaKind,
+        item_id: &str,
+        media_source_id: &str,
+    ) -> Result<u64, ApiError> {
+        let path = stream_path(media, item_id);
         let q = [("static", "true"), ("mediaSourceId", media_source_id)];
         let resp = self
             .send(Method::GET, &path, &|r| {
@@ -671,6 +677,15 @@ impl JellyfinClient {
         }
         self.relogin(None).await?;
         self.user_id().ok_or(ApiError::BadCredentials)
+    }
+}
+
+/// Static-stream route of an item: `/Audio/{id}/stream` for audio,
+/// `/Videos/{id}/stream` otherwise (both take `static=true&mediaSourceId=`).
+fn stream_path(media: MediaKind, item_id: &str) -> String {
+    match media {
+        MediaKind::Audio => format!("/Audio/{item_id}/stream"),
+        MediaKind::Video => format!("/Videos/{item_id}/stream"),
     }
 }
 

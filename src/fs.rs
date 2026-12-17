@@ -341,6 +341,7 @@ impl Filesystem for JellyFs {
             item_id: file.item_id,
             media_source_id: file.media_source_id,
             size: file.size,
+            media: file.media,
         };
         self.inner.schedule_readahead(fh.0, &src, start, end);
         // Fast path: every block already cached, reply without a task.

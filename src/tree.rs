@@ -3,7 +3,7 @@
 //! The naming part is pure (no network) and unit-tested; [`load_children`]
 //! fetches a folder's items and turns them into ordered [`Entry`]s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -11,7 +11,8 @@ use tracing::warn;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 use crate::jellyfin::model::{
-    BaseItem, CollectionType, ItemKind, LocationType, MediaProtocol, MediaSource, MediaType,
+    BaseItem, CollectionType, ItemKind, LocationType, MediaKind, MediaProtocol, MediaSource,
+    MediaType,
 };
 use crate::jellyfin::{ApiError, JellyfinClient};
 
@@ -45,16 +46,19 @@ pub struct ListingOptions {
 pub enum LibraryKind {
     Movies,
     TvShows,
+    /// Artists, albums and tracks, browsed by parent like the disk layout.
+    Music,
     /// `mixed` (null `CollectionType`), `homevideos`, `folders`: browsed by parent.
     Generic,
 }
 
 impl LibraryKind {
-    /// `None` for library types out of scope in V1 (music, books, photos, …).
+    /// `None` for library types out of scope (books, photos, playlists, …).
     pub fn from_collection_type(ct: Option<CollectionType>) -> Option<Self> {
         match ct {
             Some(CollectionType::Movies) => Some(Self::Movies),
             Some(CollectionType::TvShows) => Some(Self::TvShows),
+            Some(CollectionType::Music) => Some(Self::Music),
             None
             | Some(
                 CollectionType::HomeVideos | CollectionType::Folders | CollectionType::Unknown,
@@ -95,6 +99,25 @@ pub enum DirKind {
     Folder {
         id: String,
     },
+    /// A music artist: its albums (and any loose tracks), by `parentId`.
+    Artist {
+        id: String,
+    },
+    /// A music album: its tracks, in `Disc N` folders when it has several discs.
+    Album {
+        id: String,
+    },
+    /// One disc of a multi-disc album.
+    Disc {
+        album_id: String,
+        disc: i32,
+    },
+    /// One folder on disk of an album tagged as a single disc whose tracks
+    /// sit in several folders (`Disk 1/`, `Disk 2/`…). `dir` is the server path.
+    AlbumDir {
+        album_id: String,
+        dir: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +125,7 @@ pub struct FileInfo {
     pub item_id: String,
     pub media_source_id: String,
     pub size: u64,
+    pub media: MediaKind,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +178,7 @@ enum CandidateKind {
         item_id: String,
         media_source_id: String,
         size: Option<u64>,
+        media: MediaKind,
     },
 }
 
@@ -263,10 +288,12 @@ fn finalize(mut cands: Vec<Candidate>) -> Vec<Entry> {
                 item_id,
                 media_source_id,
                 size,
+                media,
             } => EntryKind::File(FileInfo {
                 item_id,
                 media_source_id,
                 size: size.unwrap_or(0),
+                media,
             }),
         };
         out.push(Entry {
@@ -403,6 +430,14 @@ pub fn episode_stem(item: &BaseItem, season_index: Option<i32>, show: Option<&st
     }
 }
 
+/// `01 - Title`, or `Title` without a track number.
+pub fn track_stem(item: &BaseItem) -> String {
+    match item.index_number {
+        Some(i) if i >= 0 => format!("{i:02} - {}", item.name),
+        _ => item.name.clone(),
+    }
+}
+
 /// Usable sources of an item: protocol `File`, with an id.
 fn usable_sources(item: &BaseItem) -> Vec<&MediaSource> {
     item.media_sources
@@ -441,6 +476,7 @@ fn file_candidates(item: &BaseItem, base: &str, naming: Naming) -> Vec<Candidate
                     item_id: item.id.clone(),
                     media_source_id: ms_id,
                     size: ms.size,
+                    media: MediaKind::of(item),
                 },
                 mtime,
             })
@@ -552,7 +588,22 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
                 id: item.id.clone(),
             },
         )],
-        // Music, books, photos, playlists, box sets: out of scope in V1.
+        ItemKind::MusicArtist => vec![dir_candidate(
+            item,
+            ctx.dir_name(item, item.name.clone()),
+            DirKind::Artist {
+                id: item.id.clone(),
+            },
+        )],
+        ItemKind::MusicAlbum => vec![dir_candidate(
+            item,
+            ctx.dir_name(item, titled_name(item)),
+            DirKind::Album {
+                id: item.id.clone(),
+            },
+        )],
+        ItemKind::Audio if !is_virtual(item) => file_candidates(item, &track_stem(item), naming),
+        // Books, photos, playlists, box sets: out of scope.
         k if k.is_out_of_scope() => Vec::new(),
         // Any other folder kind (AggregateFolder, kinds added by newer servers…)
         // is browsed as-is rather than hidden with its contents.
@@ -637,6 +688,142 @@ fn candidates(
     items.iter().flat_map(|i| item_candidates(i, ctx)).collect()
 }
 
+/// Disc numbers of an album's tracks, when there is more than one.
+fn album_discs(tracks: &[BaseItem]) -> Option<BTreeSet<i32>> {
+    let discs: BTreeSet<i32> = tracks
+        .iter()
+        .filter_map(|t| t.parent_index_number)
+        .collect();
+    (discs.len() > 1).then_some(discs)
+}
+
+/// Folder on disk holding a track's file.
+fn track_dir(t: &BaseItem) -> Option<&str> {
+    t.media_sources
+        .iter()
+        .find_map(|ms| ms.path.as_deref())
+        .or(t.path.as_deref())
+        .and_then(parent_dir)
+}
+
+/// The one folder on disk holding all of `tracks`, if there is one.
+fn common_dir(tracks: &[&BaseItem]) -> Option<String> {
+    let mut dirs = tracks.iter().map(|t| track_dir(t));
+    let first = dirs.next()??;
+    dirs.all(|d| d == Some(first)).then(|| first.to_string())
+}
+
+/// Folders on disk of an album's tracks, when there is more than one.
+fn album_dirs(tracks: &[BaseItem]) -> Option<BTreeSet<&str>> {
+    let dirs: BTreeSet<&str> = tracks.iter().filter_map(track_dir).collect();
+    (dirs.len() > 1).then_some(dirs)
+}
+
+/// Candidates of an album tagged as one disc whose tracks sit in several
+/// folders on disk: one folder per disk folder, named as on disk.
+fn album_dir_candidates(
+    album_id: &str,
+    tracks: &[BaseItem],
+    dirs: &BTreeSet<&str>,
+    naming: Naming,
+) -> Vec<Candidate> {
+    let loose: Vec<BaseItem> = tracks
+        .iter()
+        .filter(|t| track_dir(t).is_none())
+        .cloned()
+        .collect();
+    let mut out = candidates(&loose, None, None, true, naming);
+    for dir in dirs {
+        let key = format!("{album_id}:dir:{dir}");
+        let stem = basename(dir).unwrap_or(dir).to_string();
+        out.push(Candidate {
+            sort_name: stem.to_lowercase(),
+            stem,
+            ext: None,
+            id: key.clone(),
+            key,
+            kind: CandidateKind::Dir(DirKind::AlbumDir {
+                album_id: album_id.to_string(),
+                dir: dir.to_string(),
+            }),
+            mtime: tracks
+                .iter()
+                .filter(|t| track_dir(t) == Some(dir))
+                .filter_map(|t| parse_date(t.date_created.as_deref()))
+                .min(),
+        });
+    }
+    out
+}
+
+/// Candidates of an album folder: its tracks, or with several discs one
+/// `Disc N` folder per disc (plus the tracks without a disc number).
+/// Under [`Naming::Original`], a disc folder takes the name of the folder
+/// holding its tracks on disk when each disc has its own. An album tagged as
+/// one disc whose tracks sit in several folders on disk shows those folders.
+fn album_candidates(album_id: &str, tracks: &[BaseItem], naming: Naming) -> Vec<Candidate> {
+    let Some(discs) = album_discs(tracks) else {
+        return match album_dirs(tracks) {
+            Some(dirs) => album_dir_candidates(album_id, tracks, &dirs, naming),
+            None => candidates(tracks, None, None, true, naming),
+        };
+    };
+    let loose: Vec<BaseItem> = tracks
+        .iter()
+        .filter(|t| t.parent_index_number.is_none())
+        .cloned()
+        .collect();
+    let mut out = candidates(&loose, None, None, true, naming);
+    let groups: Vec<(i32, Vec<&BaseItem>)> = discs
+        .iter()
+        .map(|&d| {
+            let ts = tracks
+                .iter()
+                .filter(|t| t.parent_index_number == Some(d))
+                .collect();
+            (d, ts)
+        })
+        .collect();
+    let dirs: Vec<Option<String>> = match naming {
+        Naming::Original => groups.iter().map(|(_, ts)| common_dir(ts)).collect(),
+        Naming::Jellyfin => vec![None; groups.len()],
+    };
+    // Disc folders on disk only make sense if every disc has its own folder.
+    let distinct: HashSet<&String> = dirs.iter().flatten().collect();
+    let own_dirs = distinct.len() == groups.len();
+    for ((disc, ts), dir) in groups.iter().zip(&dirs) {
+        let generated = format!("Disc {disc}");
+        let stem = dir
+            .as_deref()
+            .filter(|_| own_dirs)
+            .and_then(basename)
+            .map(str::to_string)
+            .unwrap_or(generated);
+        let key = format!("{album_id}:disc{disc}");
+        out.push(Candidate {
+            stem,
+            ext: None,
+            sort_name: format!("disc {disc:06}"),
+            id: key.clone(),
+            key,
+            kind: CandidateKind::Dir(DirKind::Disc {
+                album_id: album_id.to_string(),
+                disc: *disc,
+            }),
+            mtime: ts
+                .iter()
+                .filter_map(|t| parse_date(t.date_created.as_deref()))
+                .min(),
+        });
+    }
+    out
+}
+
+/// Entries of an album folder (pure; sizes must be known).
+pub fn album_entries(album_id: &str, tracks: &[BaseItem], naming: Naming) -> Vec<Entry> {
+    finalize(album_candidates(album_id, tracks, naming))
+}
+
 // ---------------------------------------------------------------------------
 // Loading
 
@@ -685,9 +872,10 @@ pub async fn load_children(
         }
         DirKind::Library {
             id,
-            kind: LibraryKind::Generic,
+            kind: LibraryKind::Generic | LibraryKind::Music,
         }
-        | DirKind::Folder { id } => {
+        | DirKind::Folder { id }
+        | DirKind::Artist { id } => {
             let items = client.items(id, None, true).await?;
             (items, None, None, true)
         }
@@ -698,6 +886,24 @@ pub async fn load_children(
         DirKind::Season { id, index, show } => {
             let items = client.items(id, None, true).await?;
             (items, *index, show.as_deref(), true)
+        }
+        DirKind::Album { id } => {
+            // No type filter: it would add `recursive=true`, with which Jellyfin
+            // returns no tracks for some albums. An album's children are its tracks.
+            let items = client.items(id, None, true).await?;
+            let mut cands = album_candidates(id, &items, opts.naming);
+            probe_missing_sizes(client, &mut cands).await;
+            return Ok(finalize(cands));
+        }
+        DirKind::Disc { album_id, disc } => {
+            let mut items = client.items(album_id, None, true).await?;
+            items.retain(|i| i.parent_index_number == Some(*disc));
+            (items, None, None, true)
+        }
+        DirKind::AlbumDir { album_id, dir } => {
+            let mut items = client.items(album_id, None, true).await?;
+            items.retain(|i| track_dir(i) == Some(dir.as_str()));
+            (items, None, None, true)
         }
     };
     let mut cands = candidates(&items, season_index, show, sources_loaded, opts.naming);
@@ -714,9 +920,10 @@ async fn probe_missing_sizes(client: &JellyfinClient, cands: &mut Vec<Candidate>
             item_id,
             media_source_id,
             size: size @ None,
+            media,
         } = &mut c.kind
         {
-            match client.probe_size(item_id, media_source_id).await {
+            match client.probe_size(*media, item_id, media_source_id).await {
                 Ok(s) => *size = Some(s),
                 Err(e) => {
                     warn!(
@@ -894,11 +1101,23 @@ mod tests {
         let mut shows = item("L2", ItemKind::CollectionFolder, "Shows");
         shows.collection_type = Some(CollectionType::TvShows);
         let mixed = item("L3", ItemKind::CollectionFolder, "Home/videos");
-        let mut music = item("L4", ItemKind::CollectionFolder, "Music");
-        music.collection_type = Some(CollectionType::Other);
-        let views = [movies, shows, mixed, music];
+        let mut books = item("L4", ItemKind::CollectionFolder, "Books");
+        books.collection_type = Some(CollectionType::Other);
+        let mut music = item("L5", ItemKind::CollectionFolder, "Music");
+        music.collection_type = Some(CollectionType::Music);
+        let views = [movies, shows, mixed, books, music];
         let e = library_entries(&views, &[]);
-        assert_eq!(names(&e), ["Home\u{2215}videos", "Movies", "Shows"]);
+        assert_eq!(
+            names(&e),
+            ["Home\u{2215}videos", "Movies", "Music", "Shows"]
+        );
+        assert!(matches!(
+            e[2].kind,
+            EntryKind::Dir(DirKind::Library {
+                kind: LibraryKind::Music,
+                ..
+            })
+        ));
         assert!(matches!(
             e[0].kind,
             EntryKind::Dir(DirKind::Library {
@@ -1041,7 +1260,10 @@ mod tests {
             None,
             Naming::Jellyfin,
         ));
-        assert_eq!(got, ["Beach.MP4", "Future folder kind", "Holidays"]);
+        assert_eq!(
+            got,
+            ["Beach.MP4", "Future folder kind", "Holidays", "Song.mp3"]
+        );
     }
 
     #[test]
@@ -1401,11 +1623,125 @@ mod tests {
     }
 
     #[test]
+    fn fixture_music_root_and_album() {
+        let root = entries_from_items(&fixture("music_root.json"), None, Naming::Jellyfin);
+        let got: Vec<_> = root
+            .iter()
+            .map(|e| match &e.kind {
+                EntryKind::Dir(DirKind::Artist { .. }) => format!("artist {}", e.name),
+                EntryKind::Dir(DirKind::Album { .. }) => format!("album {}", e.name),
+                k => panic!("{k:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "artist Example Band",
+                "album Example Soundtrack (2021)",
+                "artist Sample Artist"
+            ]
+        );
+
+        // Two discs: one folder per disc, named after the disc number or,
+        // with original names, after each disc's folder on disk.
+        let tracks = fixture("album_tracks.json");
+        let album = "00000000000000000000000000000203";
+        let discs = album_entries(album, &tracks, Naming::Jellyfin);
+        assert_eq!(names(&discs), ["Disc 1", "Disc 2"]);
+        assert_eq!(discs[1].key, format!("{album}:disc2"));
+        assert!(matches!(
+            &discs[1].kind,
+            EntryKind::Dir(DirKind::Disc { disc: 2, album_id }) if album_id == album
+        ));
+        assert_eq!(
+            names(&album_entries(album, &tracks, Naming::Original)),
+            ["Disk 1", "Disk 2"]
+        );
+
+        // A disc folder lists that disc's tracks.
+        let disc2: Vec<BaseItem> = tracks
+            .iter()
+            .filter(|t| t.parent_index_number == Some(2))
+            .cloned()
+            .collect();
+        let files = entries_from_items(&disc2, None, Naming::Jellyfin);
+        assert_eq!(
+            sorted_names(files.clone()),
+            ["01 - Second Wind.flac", "02 - Closing Theme.flac"]
+        );
+        assert!(matches!(
+            &files[0].kind,
+            EntryKind::File(f) if f.media == MediaKind::Audio && f.size > 0
+        ));
+    }
+
+    #[test]
+    fn single_disc_albums_and_loose_tracks() {
+        let track = |id: &str, name: &str, disc: Option<i32>, n: Option<i32>, path: &str| {
+            let mut t = item(id, ItemKind::Audio, name);
+            t.media_type = Some(MediaType::Audio);
+            t.parent_index_number = disc;
+            t.index_number = n;
+            t.media_sources = vec![src(id, None, path, Some(1))];
+            t
+        };
+        // One disc: tracks straight in the album folder.
+        let one = [
+            track("a", "Intro", Some(1), Some(1), "/m/A/1-intro.mp3"),
+            track("b", "Outro", Some(1), None, "/m/A/x.mp3"),
+        ];
+        assert_eq!(
+            sorted_names(album_entries("al", &one, Naming::Jellyfin)),
+            ["01 - Intro.mp3", "Outro.mp3"]
+        );
+        assert_eq!(
+            sorted_names(album_entries("al", &one, Naming::Original)),
+            ["1-intro.mp3", "x.mp3"]
+        );
+        // Two discs whose tracks share a folder on disk: generated disc names,
+        // and a track without a disc number stays at the album level.
+        let two = [
+            track("c", "One", Some(1), Some(1), "/m/B/01.flac"),
+            track("d", "Two", Some(2), Some(1), "/m/B/02.flac"),
+            track("e", "Bonus", None, None, "/m/B/bonus.flac"),
+        ];
+        assert_eq!(
+            sorted_names(album_entries("al", &two, Naming::Original)),
+            ["Disc 1", "Disc 2", "bonus.flac"]
+        );
+        assert_eq!(
+            sorted_names(album_entries("al", &two, Naming::Jellyfin)),
+            ["Bonus.flac", "Disc 1", "Disc 2"]
+        );
+        // One disc in the tags, several folders on disk: the disk folders.
+        let spread = [
+            track("f", "A", Some(1), Some(1), "/m/C/Disk 1/01 - A.flac"),
+            track("g", "B", Some(1), Some(1), "/m/C/Disk 2/01 - B.flac"),
+        ];
+        for naming in [Naming::Jellyfin, Naming::Original] {
+            let e = album_entries("al", &spread, naming);
+            assert_eq!(names(&e), ["Disk 1", "Disk 2"]);
+            assert_eq!(e[1].key, "al:dir:/m/C/Disk 2");
+            assert!(matches!(
+                &e[1].kind,
+                EntryKind::Dir(DirKind::AlbumDir { dir, .. }) if dir == "/m/C/Disk 2"
+            ));
+        }
+        // Video files keep the video route.
+        let mut v = item("v", ItemKind::Video, "Clip");
+        v.media_sources = vec![src("vs", None, "/m/clip.mkv", Some(1))];
+        assert!(matches!(
+            &entries_from_items(&[v], None, Naming::Jellyfin)[0].kind,
+            EntryKind::File(f) if f.media == MediaKind::Video
+        ));
+    }
+
+    #[test]
     fn fixture_user_views() {
         let views = fixture("user_views.json");
         let e = library_entries(&views, &[]);
-        // music, boxsets and playlists are not exposed.
-        assert_eq!(e.len(), views.len() - 3);
+        // boxsets and playlists are not exposed.
+        assert_eq!(e.len(), views.len() - 2);
         assert!(e.iter().any(|e| e.name == "Documentaries"));
     }
 

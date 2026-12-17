@@ -1,0 +1,214 @@
+{
+  "Items": [
+    {
+      "Name": "Opening Theme",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000204",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "Container": "flac",
+      "SortName": "0001 - 0001 - opening theme",
+      "PremiereDate": "2021-11-06T00:00:00.0000000Z",
+      "MediaSources": [
+        {
+          "Protocol": "File",
+          "Id": "00000000000000000000000000000204",
+          "Path": "/media/music/Example Soundtrack/Disk 1/01 - Opening Theme.flac",
+          "Type": "Default",
+          "Container": "flac",
+          "Size": 1000516,
+          "Name": "01 - Opening Theme",
+          "IsRemote": false,
+          "ETag": "00000000000000000000000000000304",
+          "RunTimeTicks": 1800000000,
+          "SupportsDirectPlay": true,
+          "SupportsDirectStream": true,
+          "SupportsTranscoding": true,
+          "Bitrate": 900000,
+          "MediaStreams": []
+        }
+      ],
+      "Path": "/media/music/Example Soundtrack/Disk 1/01 - Opening Theme.flac",
+      "ChannelId": null,
+      "RunTimeTicks": 1800000000,
+      "ProductionYear": 2021,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 1,
+      "IsFolder": false,
+      "Type": "Audio",
+      "Artists": [
+        "Example Composer"
+      ],
+      "Album": "Example Soundtrack",
+      "AlbumId": "00000000000000000000000000000203",
+      "AlbumArtist": "Example Composer",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Audio"
+    },
+    {
+      "Name": "First Light",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000205",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "Container": "flac",
+      "SortName": "0001 - 0002 - first light",
+      "PremiereDate": "2021-11-06T00:00:00.0000000Z",
+      "MediaSources": [
+        {
+          "Protocol": "File",
+          "Id": "00000000000000000000000000000205",
+          "Path": "/media/music/Example Soundtrack/Disk 1/02 - First Light.flac",
+          "Type": "Default",
+          "Container": "flac",
+          "Size": 1000517,
+          "Name": "02 - First Light",
+          "IsRemote": false,
+          "ETag": "00000000000000000000000000000305",
+          "RunTimeTicks": 1800000000,
+          "SupportsDirectPlay": true,
+          "SupportsDirectStream": true,
+          "SupportsTranscoding": true,
+          "Bitrate": 900000,
+          "MediaStreams": []
+        }
+      ],
+      "Path": "/media/music/Example Soundtrack/Disk 1/02 - First Light.flac",
+      "ChannelId": null,
+      "RunTimeTicks": 1800000000,
+      "ProductionYear": 2021,
+      "IndexNumber": 2,
+      "ParentIndexNumber": 1,
+      "IsFolder": false,
+      "Type": "Audio",
+      "Artists": [
+        "Example Composer"
+      ],
+      "Album": "Example Soundtrack",
+      "AlbumId": "00000000000000000000000000000203",
+      "AlbumArtist": "Example Composer",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Audio"
+    },
+    {
+      "Name": "Second Wind",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000206",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "Container": "flac",
+      "SortName": "0002 - 0001 - second wind",
+      "PremiereDate": "2021-11-06T00:00:00.0000000Z",
+      "MediaSources": [
+        {
+          "Protocol": "File",
+          "Id": "00000000000000000000000000000206",
+          "Path": "/media/music/Example Soundtrack/Disk 2/01 - Second Wind.flac",
+          "Type": "Default",
+          "Container": "flac",
+          "Size": 1000518,
+          "Name": "01 - Second Wind",
+          "IsRemote": false,
+          "ETag": "00000000000000000000000000000306",
+          "RunTimeTicks": 1800000000,
+          "SupportsDirectPlay": true,
+          "SupportsDirectStream": true,
+          "SupportsTranscoding": true,
+          "Bitrate": 900000,
+          "MediaStreams": []
+        }
+      ],
+      "Path": "/media/music/Example Soundtrack/Disk 2/01 - Second Wind.flac",
+      "ChannelId": null,
+      "RunTimeTicks": 1800000000,
+      "ProductionYear": 2021,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 2,
+      "IsFolder": false,
+      "Type": "Audio",
+      "Artists": [
+        "Example Composer"
+      ],
+      "Album": "Example Soundtrack",
+      "AlbumId": "00000000000000000000000000000203",
+      "AlbumArtist": "Example Composer",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Audio"
+    },
+    {
+      "Name": "Closing Theme",
+      "ServerId": "00000000000000000000000000000099",
+      "Id": "00000000000000000000000000000207",
+      "DateCreated": "2024-03-02T10:00:00.0000000Z",
+      "Container": "flac",
+      "SortName": "0002 - 0002 - closing theme",
+      "PremiereDate": "2021-11-06T00:00:00.0000000Z",
+      "MediaSources": [
+        {
+          "Protocol": "File",
+          "Id": "00000000000000000000000000000207",
+          "Path": "/media/music/Example Soundtrack/Disk 2/02 - Closing Theme.flac",
+          "Type": "Default",
+          "Container": "flac",
+          "Size": 1000519,
+          "Name": "02 - Closing Theme",
+          "IsRemote": false,
+          "ETag": "00000000000000000000000000000307",
+          "RunTimeTicks": 1800000000,
+          "SupportsDirectPlay": true,
+          "SupportsDirectStream": true,
+          "SupportsTranscoding": true,
+          "Bitrate": 900000,
+          "MediaStreams": []
+        }
+      ],
+      "Path": "/media/music/Example Soundtrack/Disk 2/02 - Closing Theme.flac",
+      "ChannelId": null,
+      "RunTimeTicks": 1800000000,
+      "ProductionYear": 2021,
+      "IndexNumber": 2,
+      "ParentIndexNumber": 2,
+      "IsFolder": false,
+      "Type": "Audio",
+      "Artists": [
+        "Example Composer"
+      ],
+      "Album": "Example Soundtrack",
+      "AlbumId": "00000000000000000000000000000203",
+      "AlbumArtist": "Example Composer",
+      "UserData": {
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "FileSystem",
+      "MediaType": "Audio"
+    }
+  ],
+  "TotalRecordCount": 4,
+  "StartIndex": 0
+}

@@ -94,15 +94,15 @@ pub enum ItemKind {
     Folder,
     CollectionFolder,
     Video,
-    // Out of scope in V1 (spec): collections, playlists, music, photos, books.
+    MusicArtist,
+    MusicAlbum,
+    Audio,
+    // Out of scope: collections, playlists, photos, books, audiobooks.
     BoxSet,
     Playlist,
     PlaylistsFolder,
     ManualPlaylistsFolder,
-    MusicAlbum,
-    MusicArtist,
     PhotoAlbum,
-    Audio,
     AudioBook,
     Book,
     Photo,
@@ -111,7 +111,7 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    /// Kinds the spec keeps out of V1, even when they are folders.
+    /// Kinds jellyfs does not show, even when they are folders.
     pub fn is_out_of_scope(self) -> bool {
         matches!(
             self,
@@ -119,10 +119,7 @@ impl ItemKind {
                 | ItemKind::Playlist
                 | ItemKind::PlaylistsFolder
                 | ItemKind::ManualPlaylistsFolder
-                | ItemKind::MusicAlbum
-                | ItemKind::MusicArtist
                 | ItemKind::PhotoAlbum
-                | ItemKind::Audio
                 | ItemKind::AudioBook
                 | ItemKind::Book
                 | ItemKind::Photo
@@ -161,6 +158,7 @@ impl ItemKind {
 pub enum CollectionType {
     Movies,
     TvShows,
+    Music,
     HomeVideos,
     Folders,
     Unknown,
@@ -191,8 +189,28 @@ pub enum MediaProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum MediaType {
     Video,
+    Audio,
     #[serde(other)]
     Other,
+}
+
+/// What a file's bytes are, which decides the streaming route
+/// (`/Videos/{id}/stream` or `/Audio/{id}/stream`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaKind {
+    #[default]
+    Video,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn of(item: &BaseItem) -> Self {
+        if item.item_type == Some(ItemKind::Audio) || item.media_type == Some(MediaType::Audio) {
+            Self::Audio
+        } else {
+            Self::Video
+        }
+    }
 }
 
 /// Major version of a `Version` string such as `12.4.0`.
@@ -216,7 +234,7 @@ mod tests {
         let json = r#"[
             {"Id":"1","Type":"Movie","LocationType":"Virtual","MediaType":"Video","CollectionType":"tvshows",
              "MediaSources":[{"Protocol":"File"},{"Protocol":"Http"}]},
-            {"Id":"2","Type":"SomeFutureKind","LocationType":"Elsewhere","MediaType":"Hologram","CollectionType":"music"},
+            {"Id":"2","Type":"SomeFutureKind","LocationType":"Elsewhere","MediaType":"Hologram","CollectionType":"books"},
             {"Id":"3"}
         ]"#;
         let items: Vec<BaseItem> = serde_json::from_str(json).unwrap();

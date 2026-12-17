@@ -171,8 +171,9 @@ async fn check_logged_in(client: &JellyfinClient) -> Result<()> {
         let note = match LibraryKind::from_collection_type(v.collection_type) {
             Some(LibraryKind::Movies) => "movies",
             Some(LibraryKind::TvShows) => "tv shows",
+            Some(LibraryKind::Music) => "music",
             Some(LibraryKind::Generic) => "browsed by folder",
-            None => "not exposed in V1",
+            None => "not exposed",
         };
         println!("  - {} [{note}] id={}", v.name, v.id);
     }

@@ -20,6 +20,7 @@ use tokio::task::AbortHandle;
 use tracing::debug;
 
 use crate::cli::ReadEndpoint;
+use crate::jellyfin::model::MediaKind;
 use crate::jellyfin::{ApiError, JellyfinClient};
 
 /// `(inode, block index)`.
@@ -63,6 +64,7 @@ pub struct FileSource {
     pub item_id: String,
     pub media_source_id: String,
     pub size: u64,
+    pub media: MediaKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +262,7 @@ impl BlockCache {
             }
         };
         let this = self.clone();
-        let (item, source) = (src.item_id.clone(), src.media_source_id.clone());
+        let (item, source, media) = (src.item_id.clone(), src.media_source_id.clone(), src.media);
         let task = self.rt.spawn(async move {
             let _permit = match permit {
                 Some(p) => p,
@@ -274,7 +276,7 @@ impl BlockCache {
             debug!(ino = key.0, block = key.1, ?priority, "fetching block");
             let res = this
                 .client
-                .read_range(this.route, &item, &source, start, end)
+                .read_range(this.route, media, &item, &source, start, end)
                 .await
                 .map_err(|e| BlockError::Api(Arc::new(e)));
             let mut s = this.state();

@@ -1,8 +1,8 @@
 # jellyfs
 
 `jellyfs` mounts a [Jellyfin](https://jellyfin.org) library as a **read-only FUSE filesystem** on
-Linux. Players (mpv, VLC, Kodi) and ordinary tools (`ls`, `cp`, `find`) see movies and episodes as
-local files. Nothing is downloaded ahead of time, nothing is transcoded, and seeking is fast.
+Linux. Players (mpv, VLC, Kodi) and ordinary tools (`ls`, `cp`, `find`) see movies, episodes and
+music as local files. Nothing is downloaded ahead of time, nothing is transcoded, and seeking is fast.
 
 ```
 /mnt/jellyfin/
@@ -18,6 +18,11 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 │       └── S01/
 │           ├── The Expanse (2015) S01E01 - Dulcinea.mkv
 │           └── The Expanse (2015) S01E09-E10 - Critical Mass.mkv
+├── Music/
+│   └── Daft Punk/
+│       └── Discovery (2001)/
+│           ├── 01 - One More Time.flac
+│           └── 02 - Aerodynamic.flac
 └── Home videos/
 ```
 
@@ -58,7 +63,7 @@ flowchart LR
     end
 
     task -- "folders: GET /Items?parentId=… (JSON)" --> api
-    task -- "file data: GET /Videos/{id}/stream (Range)" --> api
+    task -- "file data: GET /Videos or /Audio/{id}/stream (Range)" --> api
     reply --> kernel
 ```
 
@@ -66,7 +71,7 @@ Two ideas carry the whole design:
 
 1. **The directory tree comes from the Jellyfin REST API.** The mount root holds one folder per
    library. Below that, folders and files are built from Jellyfin items (movies, series, seasons,
-   episodes) and named after their metadata, not after the paths on the server's disk (unless
+   episodes, artists, albums, tracks) and named after their metadata, not after the paths on the server's disk (unless
    `--original-names` is given).
 2. **Every `read` becomes an HTTP `Range` request on the original file.** jellyfs asks for the
    original file (`static=true`), never a transcode, so the bytes you read are the bytes on the
@@ -128,6 +133,10 @@ whole mount, including a plain `ls` in another terminal. So:
 | Series folder | `Name (Year)` |
 | Season folder | `S01` (`S00` for specials), or Jellyfin's season name when it has no number |
 | Episode file | `<Series folder> S01E01 - Title.ext`; multi-episode `<Series folder> S01E09-E10 - Title.ext` |
+| Artist folder | its Jellyfin name |
+| Album folder | `Name (Year)` |
+| Disc folder | `Disc 1`, `Disc 2`… when the tracks are tagged with several discs; when they are tagged as one disc but sit in several folders on disk (`Disk 1/`, `CD2/`…), those folders, named as on disk |
+| Track file | `01 - Title.ext`, or `Title.ext` without a track number |
 | Generic libraries (mixed, home videos) | folders as they are on the server |
 
 `/` in names becomes `∕` (U+2215), and names are truncated to 255 bytes. Duplicate names in a
@@ -144,12 +153,16 @@ series, then seasons), so:
 - libraries keep their Jellyfin names, since a library can span several folders;
 - items without a path on disk (virtual seasons, sources without a path) keep the default name.
 
+Music libraries follow Jellyfin's own tree, which mirrors the disk: artist folders, then their
+albums; albums stored directly in the library stay at its root. Tracks are read from
+`/Audio/{id}/stream?static=true` (or `/Items/{id}/Download`), so the bytes are the original file's.
+
 Mixed libraries are shown by item type: movies as movie folders, series with the TV naming,
-plain folders as they are, other videos as `{Name}.{ext}`.
+artists and albums as above, plain folders as they are, other videos and tracks as `{Name}.{ext}`.
 
 Skipped: missing (virtual) episodes and remote or `.strm` sources. Virtual *seasons* are kept,
-because Jellyfin creates them for real episodes stored outside a season folder. Music, books,
-photos, playlists and collections are not exposed in V1.
+because Jellyfin creates them for real episodes stored outside a season folder. Books, audiobooks,
+photos, playlists and collections are not exposed.
 
 ### Errors
 
@@ -205,8 +218,8 @@ Login:     ok (user id 4f0c…)
 Version:   12.4.0
 Libraries: 3
   - Movies [movies] id=…
-  - Shows [tvshows] id=…
-  - Music [music] id=…  (not exposed in V1)
+  - Shows [tv shows] id=…
+  - Music [music] id=…
 ```
 
 `check` exits with a non-zero code and a readable message if the server is unreachable, is not
@@ -461,8 +474,9 @@ is safe to share.
 | M3 Direct reads | `read` with one `Range` request per call; choose the default read route | done |
 | M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | done |
 | M5 Polish | background mode (`--detach`), sizes with units, end-to-end tests, systemd example | done |
+| Music | music libraries: artists, albums, disc folders, tracks read from `/Audio/{id}/stream` | done |
 
-Out of scope for V1: writing, transcoding, music, books, photos, playlists, collections, external
+Out of scope: writing, transcoding, books, audiobooks, photos, playlists, collections, external
 subtitles, playback progress reporting, macOS and Windows, and a persistent disk cache.
 
 ## License

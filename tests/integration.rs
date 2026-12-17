@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use jellyfs::jellyfin::model::MediaKind;
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
 use reqwest::Url;
 use secrecy::SecretString;
@@ -642,7 +643,7 @@ async fn range_reads_both_routes() {
             (FILE_LEN - 100, FILE_LEN - 1),
         ] {
             let got = c
-                .read_range(route, "item1", "src1", start, end)
+                .read_range(route, MediaKind::Video, "item1", "src1", start, end)
                 .await
                 .unwrap();
             assert_eq!(got.len() as u64, end - start + 1, "{route:?} {start}-{end}");
@@ -672,9 +673,16 @@ async fn whole_file_sha256_matches() {
     while off < FILE_LEN {
         let end = (off + chunk - 1).min(FILE_LEN - 1);
         ours.update(
-            c.read_range(ReadEndpoint::Stream, "item1", "src1", off, end)
-                .await
-                .unwrap(),
+            c.read_range(
+                ReadEndpoint::Stream,
+                MediaKind::Video,
+                "item1",
+                "src1",
+                off,
+                end,
+            )
+            .await
+            .unwrap(),
         );
         off = end + 1;
     }
@@ -693,7 +701,14 @@ async fn range_ignored_is_rejected() {
         .mount(&server)
         .await;
     let err = c
-        .read_range(ReadEndpoint::Stream, "item1", "src1", 100, 199)
+        .read_range(
+            ReadEndpoint::Stream,
+            MediaKind::Video,
+            "item1",
+            "src1",
+            100,
+            199,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ApiError::RangeIgnored { .. }), "{err}");
@@ -715,7 +730,14 @@ async fn mismatched_content_range_is_rejected() {
         .mount(&server)
         .await;
     let err = c
-        .read_range(ReadEndpoint::Stream, "item1", "src1", 100, 199)
+        .read_range(
+            ReadEndpoint::Stream,
+            MediaKind::Video,
+            "item1",
+            "src1",
+            100,
+            199,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.errno(), libc::EIO, "{err}");
@@ -802,6 +824,7 @@ async fn block_setup(
         item_id: "item1".into(),
         media_source_id: "src1".into(),
         size: FILE_LEN,
+        media: MediaKind::Video,
     };
     (server, cache, src)
 }
@@ -938,4 +961,74 @@ async fn prefetch_skips_present_blocks() {
     assert!(cache.read_cached(&src, bs, 3 * bs - 1).is_some());
     assert!(cache.prefetch(&src, 0..3).is_empty());
     assert_eq!(stream_requests(&server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn music_album_discs_and_audio_reads() {
+    use jellyfs::cli::ReadEndpoint;
+    use jellyfs::tree::{DirKind, EntryKind, ListingOptions, load_children};
+    let server = MockServer::start().await;
+    let c = logged_in(&server, 500).await;
+    let album = "00000000000000000000000000000203";
+    let json = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/album_tracks.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let tracks: Vec<serde_json::Value> = serde_json::from_value(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["Items"].clone(),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("parentId", album))
+        .respond_with(page(&tracks, 0, 10, tracks.len()))
+        .mount(&server)
+        .await;
+    let opts = ListingOptions::default();
+    let discs = load_children(&c, &DirKind::Album { id: album.into() }, &opts)
+        .await
+        .unwrap();
+    let names: Vec<&str> = discs.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Disc 1", "Disc 2"]);
+    let EntryKind::Dir(disc2) = &discs[1].kind else {
+        panic!("{:?}", discs[1].kind)
+    };
+    let files = load_children(&c, disc2, &opts).await.unwrap();
+    let names: Vec<&str> = files.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["01 - Second Wind.flac", "02 - Closing Theme.flac"]);
+    let EntryKind::File(f) = &files[0].kind else {
+        panic!("{:?}", files[0].kind)
+    };
+    assert_eq!(f.media, MediaKind::Audio);
+
+    // Audio is read from /Audio/{id}/stream, never /Videos.
+    Mock::given(method("GET"))
+        .and(path(format!("/Audio/{}/stream", f.item_id)))
+        .and(query_param("static", "true"))
+        .and(query_param("mediaSourceId", f.media_source_id.as_str()))
+        .and(AuthHeader { with_token: true })
+        .respond_with(RangeFile)
+        .mount(&server)
+        .await;
+    let got = c
+        .read_range(
+            ReadEndpoint::Stream,
+            f.media,
+            &f.item_id,
+            &f.media_source_id,
+            0,
+            4095,
+        )
+        .await
+        .unwrap();
+    assert!(got.as_ref() == file_slice(0, 4095).as_slice());
+    let video_hits = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().starts_with("/Videos/"))
+        .count();
+    assert_eq!(video_hits, 0);
 }
