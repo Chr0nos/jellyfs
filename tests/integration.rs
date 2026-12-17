@@ -175,8 +175,11 @@ async fn unreachable_server() {
         password: SecretString::from("x".to_string()),
         device_name: "h".into(),
         device_id: "d".into(),
+        // Windows retries a refused connection for ~2 s instead of failing at
+        // once: the connect timeout must fire before the request deadline,
+        // as it does with the defaults (10 s and 30 s).
         connect_timeout: Duration::from_secs(1),
-        read_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(10),
         retries: 0,
     })
     .unwrap();
