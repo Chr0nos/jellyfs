@@ -11,7 +11,7 @@
 
 pkgname=jellyfs-git
 _pkgname=jellyfs
-pkgver=0.1.0.r10.gce237bd
+pkgver=0.1.0.r16.gc8f7726
 pkgrel=1
 pkgdesc="Mount a Jellyfin library as a read-only FUSE filesystem"
 arch=('x86_64' 'aarch64')
@@ -20,7 +20,7 @@ depends=('fuse3' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'git')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
-options=('!lto')
+options=('!lto' '!debug')
 source=("$_pkgname::git+file://$(realpath "$startdir/../..")")
 sha256sums=('SKIP')
 
