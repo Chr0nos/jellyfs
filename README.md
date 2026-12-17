@@ -175,7 +175,7 @@ server returns an error instead of hanging the program that reads.
 ## Installation
 
 On Arch Linux, `packaging/archlinux/PKGBUILD` builds the `jellyfs-git` package from the
-committed HEAD of this repository (`/usr/bin/jellyfs`, depends on `fuse3`):
+latest `master` on GitHub (`/usr/bin/jellyfs`, depends on `fuse3`):
 
 ```sh
 make archinstall                       # or: yay -Bi packaging/archlinux

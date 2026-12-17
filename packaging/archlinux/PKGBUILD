@@ -1,19 +1,18 @@
 # Maintainer: Sebastien Nicolet
 #
-# Builds jellyfs from the committed HEAD of the local git repository this
-# PKGBUILD lives in (two levels up). Uncommitted changes are not packaged.
+# Builds the latest master of https://github.com/Chr0nos/jellyfs.
+# Local or unpushed commits are not packaged.
 #
+#   make archinstall                   # from the repository root
 #   yay -Bi packaging/archlinux        # build and install with yay
 #   cd packaging/archlinux && makepkg -si
-#
-# Once the repository is published, replace the source line with its URL,
-# e.g. source=("$_pkgname::git+https://example.org/you/jellyfs.git").
 
 pkgname=jellyfs-git
 _pkgname=jellyfs
-pkgver=0.1.0.r18.g5e61d60
+pkgver=0.1.0.r19.g25a4cea
 pkgrel=1
 pkgdesc="Mount a Jellyfin library as a read-only FUSE filesystem"
+url="https://github.com/Chr0nos/jellyfs"
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('fuse3' 'gcc-libs' 'glibc')
@@ -21,7 +20,8 @@ makedepends=('cargo' 'git')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 options=('!lto' '!debug')
-source=("$_pkgname::git+file://$(realpath "$startdir/../..")")
+source=("$_pkgname::git+https://github.com/Chr0nos/jellyfs.git#branch=master")
+# A VCS source that follows a branch has no fixed checksum.
 sha256sums=('SKIP')
 
 pkgver() {
