@@ -1032,3 +1032,108 @@ async fn music_album_discs_and_audio_reads() {
         .count();
     assert_eq!(video_hits, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Windows frontend: paths resolved from the root
+
+#[tokio::test]
+async fn resolve_windows_paths_ignoring_case() {
+    use jellyfs::block_cache::BlockCache;
+    use jellyfs::cli::ReadEndpoint;
+    use jellyfs::fs::{Core, FsConfig};
+    use jellyfs::meta_cache::MetaCache;
+    use jellyfs::tree::{EntryKind, ListingOptions, NameRules};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    let server = MockServer::start().await;
+    let c = Arc::new(logged_in(&server, 500).await);
+    Mock::given(method("GET"))
+        .and(path("/UserViews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Items": [{"Id": "lib", "Name": "Films", "CollectionType": "movies"}],
+            "TotalRecordCount": 1, "StartIndex": 0
+        })))
+        .mount(&server)
+        .await;
+    let light = serde_json::json!({
+        "Id": "m1", "Name": "Star Wars: A New Hope", "Type": "Movie",
+        "ProductionYear": 1977, "LocationType": "FileSystem", "MediaType": "Video"
+    });
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("parentId", "lib"))
+        .respond_with(page(&[light], 0, 10, 1))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("ids", "m1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Items": [{
+                "Id": "m1", "Name": "Star Wars: A New Hope", "Type": "Movie",
+                "ProductionYear": 1977, "LocationType": "FileSystem", "MediaType": "Video",
+                "MediaSources": [{"Id": "s1", "Protocol": "File", "Path": "/m/sw.mkv", "Size": 42}]
+            }],
+            "TotalRecordCount": 1
+        })))
+        .mount(&server)
+        .await;
+
+    let core = |names| {
+        let meta = MetaCache::new(
+            c.clone(),
+            ListingOptions {
+                names,
+                ..Default::default()
+            },
+            Duration::from_secs(60),
+        );
+        let blocks = BlockCache::new(
+            c.clone(),
+            ReadEndpoint::Stream,
+            1 << 20,
+            8 << 20,
+            2,
+            tokio::runtime::Handle::current(),
+        );
+        Core::new(
+            meta,
+            blocks,
+            FsConfig {
+                uid: 0,
+                gid: 0,
+                mount_time: SystemTime::UNIX_EPOCH,
+                op_timeout: Duration::from_secs(5),
+                block_size: 1 << 20,
+                readahead: 0,
+            },
+        )
+    };
+
+    let win = core(NameRules::Windows);
+    let (_, root) = win.resolve("\\").await.unwrap();
+    assert!(root.is_dir());
+    let file =
+        "\\films\\STAR WARS\u{FF1A} A NEW HOPE (1977)\\star wars\u{FF1A} a new hope (1977).MKV";
+    let (ino, node) = win.resolve(file).await.unwrap();
+    assert_eq!(node.name, "Star Wars\u{FF1A} A New Hope (1977).mkv");
+    let EntryKind::File(f) = &node.kind else {
+        panic!("not a file")
+    };
+    assert_eq!(f.size, 42);
+    assert_eq!(win.file_source(ino).unwrap().media_source_id, "s1");
+    assert_eq!(
+        win.resolve("\\Films\\Nope").await.unwrap_err(),
+        libc::ENOENT
+    );
+
+    // Unix rules: exact names only, `:` kept.
+    let unix = core(NameRules::Unix);
+    assert_eq!(unix.resolve("/films").await.unwrap_err(), libc::ENOENT);
+    let (_, node) = unix
+        .resolve("/Films/Star Wars: A New Hope (1977)")
+        .await
+        .unwrap();
+    assert!(node.is_dir());
+}

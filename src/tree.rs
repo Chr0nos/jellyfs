@@ -34,12 +34,45 @@ pub enum Naming {
     Original,
 }
 
-/// What a listing shows: the libraries kept at the root, and the naming.
+/// Which file names the mount's operating system accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NameRules {
+    /// Anything but `/` and NUL; names are case-sensitive.
+    #[default]
+    Unix,
+    /// Also none of `< > : " \ | ? *` (replaced by their full-width
+    /// look-alikes), no reserved device names (`CON`, `NUL`, `COM1`…), and
+    /// names that differ only by case collide.
+    Windows,
+}
+
+impl NameRules {
+    /// The rules of the platform jellyfs was built for.
+    pub fn native() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+
+    /// The key under which two names of one folder collide.
+    pub fn fold(self, name: &str) -> String {
+        match self {
+            Self::Unix => name.to_string(),
+            Self::Windows => name.to_lowercase(),
+        }
+    }
+}
+
+/// What a listing shows: the libraries kept at the root, the naming, and the
+/// file name rules.
 #[derive(Debug, Clone, Default)]
 pub struct ListingOptions {
     /// Library names or ids to keep at the root; empty keeps them all.
     pub libraries: Vec<String>,
     pub naming: Naming,
+    pub names: NameRules,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +234,46 @@ pub fn sanitize(s: &str) -> String {
     }
 }
 
+/// Device names Windows reserves, whatever the case and extension.
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// [`sanitize`], then under [`NameRules::Windows`] replace the characters
+/// Windows forbids with their full-width look-alikes and append `_` to a
+/// reserved device name (`CON` → `CON_`, `nul.txt` → `nul_.txt`).
+pub fn sanitize_for(s: &str, rules: NameRules) -> String {
+    let clean = sanitize(s);
+    if rules == NameRules::Unix {
+        return clean;
+    }
+    let mut out: String = clean
+        .chars()
+        .map(|c| match c {
+            '<' => '\u{FF1C}',
+            '>' => '\u{FF1E}',
+            ':' => '\u{FF1A}',
+            '"' => '\u{FF02}',
+            '\\' => '\u{FF3C}',
+            '|' => '\u{FF5C}',
+            '?' => '\u{FF1F}',
+            '*' => '\u{FF0A}',
+            c => c,
+        })
+        .collect();
+    let first = out.split('.').next().unwrap_or_default();
+    let device = first.trim_end_matches(' ');
+    if WINDOWS_RESERVED
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(device))
+    {
+        out.insert(device.len(), '_');
+    }
+    out
+}
+
 /// A usable extension: 1 to 10 ASCII alphanumeric characters.
 fn valid_ext(e: &str) -> Option<String> {
     let e = e.trim();
@@ -259,7 +332,7 @@ pub fn build_name(stem: &str, ext: Option<&str>, n: usize) -> String {
 
 /// Sort candidates by (`SortName`, `Id`), then give each a unique name,
 /// appending ` (2)`, ` (3)`… before the extension on collisions.
-fn finalize(mut cands: Vec<Candidate>) -> Vec<Entry> {
+fn finalize(mut cands: Vec<Candidate>, rules: NameRules) -> Vec<Entry> {
     cands.sort_by(|a, b| {
         (a.sort_name.as_str(), a.id.as_str(), a.key.as_str()).cmp(&(
             b.sort_name.as_str(),
@@ -270,14 +343,14 @@ fn finalize(mut cands: Vec<Candidate>) -> Vec<Entry> {
     let mut used: HashSet<String> = HashSet::with_capacity(cands.len());
     let mut out = Vec::with_capacity(cands.len());
     for c in cands {
-        let stem = sanitize(&c.stem);
+        let stem = sanitize_for(&c.stem, rules);
         let mut n = 1;
         let mut name = build_name(&stem, c.ext.as_deref(), n);
-        while used.contains(&name) {
+        while used.contains(&rules.fold(&name)) {
             n += 1;
             name = build_name(&stem, c.ext.as_deref(), n);
         }
-        used.insert(name.clone());
+        used.insert(rules.fold(&name));
         let kind = match c.kind {
             CandidateKind::Dir(DirKind::Show { id, .. }) => EntryKind::Dir(DirKind::Show {
                 id,
@@ -624,12 +697,16 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
 /// Entries of a movie folder (files from its media sources). Pure: a source
 /// without `Size` gets size 0 here; [`load_children`] probes it instead.
 pub fn movie_entries(item: &BaseItem, naming: Naming) -> Vec<Entry> {
-    finalize(file_candidates(item, &titled_name(item), naming))
+    finalize(
+        file_candidates(item, &titled_name(item), naming),
+        NameRules::Unix,
+    )
 }
 
 /// Root entries: one folder per supported library, optionally filtered by
-/// name (case-insensitive) or id.
-pub fn library_entries(views: &[BaseItem], filter: &[String]) -> Vec<Entry> {
+/// name (case-insensitive) or id (`opts.libraries`).
+pub fn library_entries(views: &[BaseItem], opts: &ListingOptions) -> Vec<Entry> {
+    let filter = &opts.libraries;
     let cands = views
         .iter()
         .filter(|v| {
@@ -654,7 +731,7 @@ pub fn library_entries(views: &[BaseItem], filter: &[String]) -> Vec<Entry> {
             })
         })
         .collect();
-    finalize(cands)
+    finalize(cands, opts.names)
 }
 
 /// Entries for items listed under a folder (pure; sizes must be known).
@@ -663,7 +740,10 @@ pub fn entries_from_items(
     season_index: Option<i32>,
     naming: Naming,
 ) -> Vec<Entry> {
-    finalize(candidates(items, season_index, None, true, naming))
+    finalize(
+        candidates(items, season_index, None, true, naming),
+        NameRules::Unix,
+    )
 }
 
 /// Candidates for all items of one listing.
@@ -821,7 +901,7 @@ fn album_candidates(album_id: &str, tracks: &[BaseItem], naming: Naming) -> Vec<
 
 /// Entries of an album folder (pure; sizes must be known).
 pub fn album_entries(album_id: &str, tracks: &[BaseItem], naming: Naming) -> Vec<Entry> {
-    finalize(album_candidates(album_id, tracks, naming))
+    finalize(album_candidates(album_id, tracks, naming), NameRules::Unix)
 }
 
 // ---------------------------------------------------------------------------
@@ -836,7 +916,7 @@ pub async fn load_children(
     let (items, season_index, show, sources_loaded) = match dir {
         DirKind::Root => {
             let views = client.user_views().await?;
-            return Ok(library_entries(&views, &opts.libraries));
+            return Ok(library_entries(&views, opts));
         }
         DirKind::Movie {
             item,
@@ -851,7 +931,7 @@ pub async fn load_children(
             };
             let mut cands = file_candidates(item, &titled_name(item), opts.naming);
             probe_missing_sizes(client, &mut cands).await;
-            return Ok(finalize(cands));
+            return Ok(finalize(cands, opts.names));
         }
         DirKind::Library {
             id,
@@ -893,7 +973,7 @@ pub async fn load_children(
             let items = client.items(id, None, true).await?;
             let mut cands = album_candidates(id, &items, opts.naming);
             probe_missing_sizes(client, &mut cands).await;
-            return Ok(finalize(cands));
+            return Ok(finalize(cands, opts.names));
         }
         DirKind::Disc { album_id, disc } => {
             let mut items = client.items(album_id, None, true).await?;
@@ -908,7 +988,7 @@ pub async fn load_children(
     };
     let mut cands = candidates(&items, season_index, show, sources_loaded, opts.naming);
     probe_missing_sizes(client, &mut cands).await;
-    Ok(finalize(cands))
+    Ok(finalize(cands, opts.names))
 }
 
 /// For files without `Size`, ask the server with `Range: bytes=0-0`; drop the
@@ -1106,7 +1186,7 @@ mod tests {
         let mut music = item("L5", ItemKind::CollectionFolder, "Music");
         music.collection_type = Some(CollectionType::Music);
         let views = [movies, shows, mixed, books, music];
-        let e = library_entries(&views, &[]);
+        let e = library_entries(&views, &ListingOptions::default());
         assert_eq!(
             names(&e),
             ["Home\u{2215}videos", "Movies", "Music", "Shows"]
@@ -1125,7 +1205,13 @@ mod tests {
                 ..
             })
         ));
-        let e = library_entries(&views, &["shows".into(), "L1".into()]);
+        let e = library_entries(
+            &views,
+            &ListingOptions {
+                libraries: vec!["shows".into(), "L1".into()],
+                ..Default::default()
+            },
+        );
         assert_eq!(names(&e), ["Movies", "Shows"]);
     }
 
@@ -1508,6 +1594,53 @@ mod tests {
     }
 
     #[test]
+    fn windows_name_rules() {
+        let win = |s| sanitize_for(s, NameRules::Windows);
+        assert_eq!(win("Star Wars: Episode IV"), "Star Wars\u{FF1A} Episode IV");
+        assert_eq!(
+            win(r#"a<b>c"d\e|f?g*h"#),
+            "a\u{FF1C}b\u{FF1E}c\u{FF02}d\u{FF3C}e\u{FF5C}f\u{FF1F}g\u{FF0A}h"
+        );
+        assert_eq!(win("AC/DC"), "AC\u{2215}DC");
+        assert_eq!(win("Con"), "Con_");
+        assert_eq!(win("nul.txt"), "nul_.txt");
+        assert_eq!(win("COM1 . x"), "COM1_ . x");
+        assert_eq!(win("Console"), "Console");
+        assert_eq!(win("Why?."), "Why\u{FF1F}");
+        // Unix rules leave all of these alone.
+        assert_eq!(
+            sanitize_for("Star Wars: Episode IV?", NameRules::Unix),
+            "Star Wars: Episode IV?"
+        );
+        assert_eq!(sanitize_for("Con", NameRules::Unix), "Con");
+    }
+
+    #[test]
+    fn windows_names_collide_ignoring_case() {
+        let views: Vec<BaseItem> = serde_json::from_value(serde_json::json!([
+            {"Id": "L1", "Name": "Films", "CollectionType": "movies"},
+            {"Id": "L2", "Name": "films", "CollectionType": "movies"},
+            {"Id": "L3", "Name": "What?", "CollectionType": "movies"}
+        ]))
+        .unwrap();
+        let names = |rules| {
+            let opts = ListingOptions {
+                names: rules,
+                ..Default::default()
+            };
+            library_entries(&views, &opts)
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(NameRules::Unix), ["Films", "films", "What?"]);
+        assert_eq!(
+            names(NameRules::Windows),
+            ["Films", "films (2)", "What\u{FF1F}"]
+        );
+    }
+
+    #[test]
     fn truncation_keeps_extension_and_chars() {
         let long = "é".repeat(200); // 400 bytes
         let n = build_name(&long, Some("mkv"), 1);
@@ -1739,7 +1872,7 @@ mod tests {
     #[test]
     fn fixture_user_views() {
         let views = fixture("user_views.json");
-        let e = library_entries(&views, &[]);
+        let e = library_entries(&views, &ListingOptions::default());
         // boxsets and playlists are not exposed.
         assert_eq!(e.len(), views.len() - 2);
         assert!(e.iter().any(|e| e.name == "Documentaries"));

@@ -15,7 +15,9 @@ use tokio::sync::Semaphore;
 
 use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, MountArgs, TreeArgs};
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
-use jellyfs::tree::{DirKind, Entry, EntryKind, LibraryKind, ListingOptions, load_children};
+use jellyfs::tree::{
+    DirKind, Entry, EntryKind, LibraryKind, ListingOptions, NameRules, load_children,
+};
 use jellyfs::{daemon, password, state};
 
 /// Serve allocations of 1 MiB and more (cache blocks, HTTP bodies) with their
@@ -294,6 +296,7 @@ async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
     let filter = Arc::new(ListingOptions {
         libraries: args.libraries.clone(),
         naming: args.naming.naming(),
+        names: NameRules::native(),
     });
     let result = walk(
         client.clone(),
@@ -364,7 +367,8 @@ fn mount(
     rt: tokio::runtime::Runtime,
     reporter: &mut Option<daemon::Reporter>,
 ) -> Result<()> {
-    use jellyfs::fs::{FsConfig, JellyFs};
+    use jellyfs::fs::linux::JellyFsLinux;
+    use jellyfs::fs::{Core, FsConfig};
     use jellyfs::meta_cache::MetaCache;
 
     check_mountpoint(&args.mountpoint)?;
@@ -375,7 +379,12 @@ fn mount(
         client.login().await?;
         client.user_views().await
     })?;
-    let libraries = jellyfs::tree::library_entries(&views, &args.libraries);
+    let listing = ListingOptions {
+        libraries: args.libraries.clone(),
+        naming: args.naming.naming(),
+        names: NameRules::native(),
+    };
+    let libraries = jellyfs::tree::library_entries(&views, &listing);
     if libraries.is_empty() {
         bail!(
             "no supported library to mount (filter: {:?})",
@@ -386,10 +395,7 @@ fn mount(
     let client = Arc::new(client);
     let meta = MetaCache::new(
         client.clone(),
-        ListingOptions {
-            libraries: args.libraries.clone(),
-            naming: args.naming.naming(),
-        },
+        listing,
         Duration::from_secs(args.metadata_ttl),
     );
     // SAFETY: getuid/getgid cannot fail.
@@ -411,7 +417,11 @@ fn mount(
         rt.handle().clone(),
     );
     let destroyed = Arc::new(tokio::sync::Notify::new());
-    let fs = JellyFs::new(meta, blocks, cfg, rt.handle().clone(), destroyed.clone());
+    let fs = JellyFsLinux::new(
+        Core::new(meta, blocks, cfg),
+        rt.handle().clone(),
+        destroyed.clone(),
+    );
 
     let mut config = fuser::Config::default();
     config.mount_options = vec![

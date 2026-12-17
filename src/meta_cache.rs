@@ -13,7 +13,9 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::jellyfin::{ApiError, JellyfinClient};
-use crate::tree::{DirKind, Entry, EntryKind, InodeTable, ListingOptions, ROOT_INO, load_children};
+use crate::tree::{
+    DirKind, Entry, EntryKind, InodeTable, ListingOptions, NameRules, ROOT_INO, load_children,
+};
 
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -125,6 +127,8 @@ impl MetaCache {
     }
 
     /// `parent`'s child called `name`, if its listing is loaded and fresh.
+    /// Under [`NameRules::Windows`] a name that differs only by case matches
+    /// too (names are unique ignoring case there).
     pub fn cached_lookup(&self, parent: u64, name: &str) -> Cached<(u64, Node)> {
         let s = self.state.read().ok()?;
         let Some(p) = s.nodes.get(&parent) else {
@@ -137,9 +141,24 @@ impl MetaCache {
         Some(
             l.by_name
                 .get(name)
-                .and_then(|ino| s.nodes.get(ino).map(|n| (*ino, n.clone())))
+                .copied()
+                .or_else(|| self.fold_lookup(l, name))
+                .and_then(|ino| s.nodes.get(&ino).map(|n| (ino, n.clone())))
                 .ok_or(MetaError::NotFound),
         )
+    }
+
+    /// Case-insensitive match under [`NameRules::Windows`].
+    fn fold_lookup(&self, l: &Listing, name: &str) -> Option<u64> {
+        let rules = self.listing.names;
+        if rules == NameRules::Unix {
+            return None;
+        }
+        let key = rules.fold(name);
+        l.children
+            .iter()
+            .find(|c| rules.fold(&c.name) == key)
+            .map(|c| c.ino)
     }
 
     /// `ino`'s children, if its listing is loaded and fresh.
