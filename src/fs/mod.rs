@@ -257,7 +257,9 @@ mod tests {
             filetime(epoch + Duration::from_nanos(150)),
             116_444_736_000_000_001
         );
-        assert_eq!(filetime(epoch - Duration::from_secs(400 * 366 * 86_400)), 0);
+        // 1601-01-01T00:00:00Z, the FILETIME origin (and the earliest time
+        // Windows' SystemTime can hold).
+        assert_eq!(filetime(epoch - Duration::from_secs(11_644_473_600)), 0);
     }
 
     #[test]

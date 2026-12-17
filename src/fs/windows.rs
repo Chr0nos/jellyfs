@@ -322,11 +322,8 @@ pub fn mount(core: Core, rt: Handle, mountpoint: &Path, ttl: Duration) -> Result
     Ok(Mount { host })
 }
 
-fn ntstatus_error(what: &str, e: &FspError) -> anyhow::Error {
-    anyhow!(
-        "WinFsp {what} failed (NTSTATUS {:#010x})",
-        e.to_ntstatus() as u32
-    )
+fn ntstatus_error(what: &str, e: &windows::core::Error) -> anyhow::Error {
+    anyhow!("WinFsp {what} failed: {e} ({:#010x})", e.code().0 as u32)
 }
 
 /// The security descriptor every node reports (self-relative, from [`SDDL`]).

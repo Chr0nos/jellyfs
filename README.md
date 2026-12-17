@@ -216,11 +216,13 @@ On Windows, install [WinFsp](https://winfsp.dev/rel/) once, then download
 It is a single static executable: no Visual C++ runtime to install. To build it yourself:
 `cargo build --release` gives `target\release\jellyfs.exe`.
 
-To cross-build that exe from Linux (with rustup): `make windows-setup` once (adds the MSVC target
-and installs `cargo-xwin`), then `make windows`, which gives
-`target/x86_64-pc-windows-msvc/release/jellyfs.exe`. The first build downloads Microsoft's CRT
-and Windows SDK into `~/.cache/cargo-xwin`, which means accepting Microsoft's license.
-`make windows-lint` runs clippy on the Windows build.
+To cross-build it from Linux, install rustup and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)
+(on Arch: `llvm-mingw-w64-toolchain-ucrt-bin`, in `/opt/llvm-mingw/llvm-mingw-ucrt`; another
+location goes in `LLVM_MINGW=`), then `make windows`. It adds the Rust target when missing and
+gives a static `target/x86_64-pc-windows-gnullvm/release/jellyfs.exe`. `make windows-lint` runs
+clippy on the Windows build, and `make windows-test` runs its tests under Wine (the WinFsp mount
+itself needs real Windows; CI does that). Releases are built for `x86_64-pc-windows-msvc` on
+GitHub Actions.
 
 ## Usage
 

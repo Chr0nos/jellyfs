@@ -8,11 +8,19 @@ DESTDIR ?=
 
 BIN := target/release/jellyfs
 
-# Windows cross-build: the same MSVC target as the release workflow.
-WIN_TARGET := x86_64-pc-windows-msvc
+# Windows cross-build with llvm-mingw (no Microsoft SDK needed). Releases are
+# built for x86_64-pc-windows-msvc by GitHub Actions; this target is for local
+# builds and checks.
+WIN_TARGET := x86_64-pc-windows-gnullvm
 WIN_EXE    := target/$(WIN_TARGET)/release/jellyfs.exe
+LLVM_MINGW ?= /opt/llvm-mingw/llvm-mingw-ucrt
+WIN_ENV    := PATH="$(LLVM_MINGW)/bin:$$PATH" \
+	CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang \
+	CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang \
+	AR_x86_64_pc_windows_gnullvm=llvm-ar \
+	BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm="--sysroot=$(LLVM_MINGW)/generic-w64-mingw32 -I$(LLVM_MINGW)/generic-w64-mingw32/include"
 
-.PHONY: all build debug test e2e fmt fmt-check clippy lint check install uninstall package archinstall windows-setup windows windows-lint clean fclean help
+.PHONY: all build debug test e2e fmt fmt-check clippy lint check install uninstall package archinstall windows-setup windows windows-lint windows-test clean fclean help
 
 all: build ## Build the release binary (default)
 
@@ -55,16 +63,18 @@ package: ## Build the Arch Linux package (packaging/archlinux)
 archinstall: ## Build the Arch Linux package and install it with pacman (asks for sudo)
 	cd packaging/archlinux && makepkg -sif
 
-windows-setup: ## Install what the Windows targets need: rustup's MSVC target and cargo-xwin
+windows-setup: ## Add rustup's Windows target (llvm-mingw must be in $(LLVM_MINGW))
 	rustup target add $(WIN_TARGET)
-	$(CARGO) install --locked cargo-xwin
 
-windows: ## Cross-build the static jellyfs.exe (the first run downloads Microsoft's CRT and SDK)
-	$(CARGO) xwin build --release --locked --target $(WIN_TARGET)
+windows: windows-setup ## Cross-build the static jellyfs.exe with llvm-mingw
+	$(WIN_ENV) $(CARGO) build --release --locked --target $(WIN_TARGET)
 	@echo "built $(WIN_EXE)"
 
-windows-lint: ## Lint the Windows build, warnings as errors
-	$(CARGO) xwin clippy --all-targets --features e2e --target $(WIN_TARGET) -- -D warnings
+windows-test: windows-setup ## Run the unit and integration tests of the Windows build under Wine
+	$(WIN_ENV) CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER=wine $(CARGO) test --locked --target $(WIN_TARGET)
+
+windows-lint: windows-setup ## Lint the Windows build, warnings as errors
+	$(WIN_ENV) $(CARGO) clippy --all-targets --features e2e --target $(WIN_TARGET) -- -D warnings
 
 clean: ## Remove jellyfs's own build outputs, keep the compiled dependencies
 	$(CARGO) clean --package jellyfs
