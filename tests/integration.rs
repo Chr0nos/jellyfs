@@ -141,12 +141,24 @@ async fn old_server_refused() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/System/Info/Public"))
-        .respond_with(public_info("10.11.5"))
+        .respond_with(public_info("10.10.7"))
         .mount(&server)
         .await;
     let err = client(&server, "good").public_info().await.unwrap_err();
     assert!(matches!(err, ApiError::UnsupportedVersion(_)), "{err}");
-    assert!(err.to_string().contains("10.11.5"));
+    assert!(err.to_string().contains("10.10.7"));
+    assert!(err.to_string().contains("10.11 or later"), "{err}");
+}
+
+#[tokio::test]
+async fn jellyfin_10_11_accepted() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/System/Info/Public"))
+        .respond_with(public_info("10.11.11"))
+        .mount(&server)
+        .await;
+    client(&server, "good").public_info().await.unwrap();
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Serde structs for the Jellyfin API, limited to the fields jellyfs reads.
-//! Checked against the OpenAPI spec of Jellyfin 12.4.0 (`<server>/api-docs/openapi.json`).
+//! Checked against the OpenAPI spec of Jellyfin 12.4.0 (`<server>/api-docs/openapi.json`);
+//! the routes and fields used are the same in 10.11.
 
 use serde::Deserialize;
 
@@ -213,9 +214,12 @@ impl MediaKind {
     }
 }
 
-/// Major version of a `Version` string such as `12.4.0`.
-pub fn major_version(version: &str) -> Option<u32> {
-    version.trim().split('.').next()?.parse().ok()
+/// `(major, minor)` of a `Version` string such as `12.4.0`.
+pub fn parse_version(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
 }
 
 #[cfg(test)]
@@ -223,10 +227,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn major() {
-        assert_eq!(major_version("12.4.0"), Some(12));
-        assert_eq!(major_version("10.11.5"), Some(10));
-        assert_eq!(major_version("garbage"), None);
+    fn versions() {
+        assert_eq!(parse_version("12.4.0"), Some((12, 4)));
+        assert_eq!(parse_version("10.11.5"), Some((10, 11)));
+        assert_eq!(parse_version(" 12.0 "), Some((12, 0)));
+        assert_eq!(parse_version("12"), None);
+        assert_eq!(parse_version("garbage"), None);
     }
 
     #[test]

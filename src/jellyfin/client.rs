@@ -24,11 +24,13 @@ use tracing::{debug, info, warn};
 use crate::cli::ReadEndpoint;
 
 use super::model::{
-    AuthenticationResult, BaseItem, ItemKind, MediaKind, QueryResult, SystemInfo, major_version,
+    AuthenticationResult, BaseItem, ItemKind, MediaKind, QueryResult, SystemInfo, parse_version,
 };
 
 pub const CLIENT_NAME: &str = "jellyfs";
-pub const MIN_MAJOR_VERSION: u32 = 12;
+/// Oldest supported server, as `(major, minor)`. The routes and fields jellyfs
+/// uses are the same in 10.11 and 12.x (12.0 followed 10.11 in the numbering).
+pub const MIN_VERSION: (u32, u32) = (10, 11);
 /// Items per page for `GET /Items`.
 pub const PAGE_SIZE: u32 = 500;
 /// Pages of `GET /Items` fetched at once after the first one.
@@ -69,7 +71,7 @@ pub enum ApiError {
     NotJellyfin(String),
     #[error("GET {path}: server ignored the Range header (HTTP {status} instead of 206)")]
     RangeIgnored { path: String, status: StatusCode },
-    #[error("Jellyfin {0} is not supported: jellyfs needs Jellyfin {MIN_MAJOR_VERSION}.0 or later")]
+    #[error("Jellyfin {0} is not supported: jellyfs needs Jellyfin {major}.{minor} or later", major = MIN_VERSION.0, minor = MIN_VERSION.1)]
     UnsupportedVersion(String),
 }
 
@@ -715,8 +717,8 @@ pub fn parse_content_range(v: &str) -> Option<ContentRange> {
 
 fn check_version(info: &SystemInfo) -> Result<(), ApiError> {
     let v = info.version.as_deref().unwrap_or("unknown");
-    match major_version(v) {
-        Some(m) if m >= MIN_MAJOR_VERSION => Ok(()),
+    match parse_version(v) {
+        Some(version) if version >= MIN_VERSION => Ok(()),
         _ => Err(ApiError::UnsupportedVersion(v.to_string())),
     }
 }
