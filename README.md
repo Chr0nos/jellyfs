@@ -177,7 +177,7 @@ On Arch Linux, `packaging/archlinux/PKGBUILD` builds the `jellyfs-git` package f
 committed HEAD of this repository (`/usr/bin/jellyfs`, depends on `fuse3`):
 
 ```sh
-yay -Bi packaging/archlinux            # or: cd packaging/archlinux && makepkg -si
+make archinstall                       # or: yay -Bi packaging/archlinux
 ```
 
 Elsewhere, with `make` (or plain Cargo):
