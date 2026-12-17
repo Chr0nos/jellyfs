@@ -18,7 +18,21 @@ use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
 use jellyfs::tree::{
     DirKind, Entry, EntryKind, LibraryKind, ListingOptions, NameRules, load_children,
 };
-use jellyfs::{daemon, password, state};
+use jellyfs::{password, state};
+
+#[cfg(unix)]
+use jellyfs::daemon::{self, Reporter};
+
+/// Without `--detach` (Unix only) there is no waiting parent to report to.
+#[cfg(not(unix))]
+enum Reporter {}
+
+#[cfg(not(unix))]
+impl Reporter {
+    fn err(self, _msg: &str) {
+        match self {}
+    }
+}
 
 /// Serve allocations of 1 MiB and more (cache blocks, HTTP bodies) with their
 /// own mmap, so an evicted block goes back to the OS. glibc otherwise raises
@@ -36,7 +50,10 @@ fn tune_allocator() {
 fn main() -> ExitCode {
     tune_allocator();
     let cli = Cli::parse();
+    #[cfg(unix)]
     let detach = matches!(&cli.command, Command::Mount(m) if m.detach);
+    #[cfg(not(unix))]
+    let detach = false;
     if let Err(e) = init_logging(cli.command.common(), detach) {
         eprintln!("jellyfs: error: {e:#}");
         return ExitCode::FAILURE;
@@ -91,8 +108,10 @@ fn run(cli: Cli) -> Result<()> {
 
     // Background mode: check what can be checked here, then fork before any
     // thread, runtime or HTTP client exists. Only the child returns.
+    #[cfg(unix)]
     let mut cli = cli;
-    let mut reporter = None;
+    let mut reporter: Option<Reporter> = None;
+    #[cfg(unix)]
     if let Command::Mount(args) = &mut cli.command
         && args.detach
     {
@@ -341,33 +360,12 @@ async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
     }
 }
 
-/// Check the mount point: an existing, empty directory.
-fn check_mountpoint(path: &std::path::Path) -> Result<()> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("mount point {} does not exist", path.display()))?;
-    if !meta.is_dir() {
-        bail!("mount point {} is not a directory", path.display());
-    }
-    let mut entries = std::fs::read_dir(path)
-        .with_context(|| format!("cannot read mount point {}", path.display()))?;
-    if entries.next().is_some() {
-        bail!(
-            "mount point {} is not empty (or something is already mounted there; \
-             try `fusermount3 -u {}`)",
-            path.display(),
-            path.display()
-        );
-    }
-    Ok(())
-}
-
 fn mount(
     client: JellyfinClient,
     args: &MountArgs,
     rt: tokio::runtime::Runtime,
-    reporter: &mut Option<daemon::Reporter>,
+    reporter: &mut Option<Reporter>,
 ) -> Result<()> {
-    use jellyfs::fs::linux::JellyFsLinux;
     use jellyfs::fs::{Core, FsConfig};
     use jellyfs::meta_cache::MetaCache;
 
@@ -398,8 +396,11 @@ fn mount(
         listing,
         Duration::from_secs(args.metadata_ttl),
     );
+    #[cfg(unix)]
     // SAFETY: getuid/getgid cannot fail.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    #[cfg(not(unix))]
+    let (uid, gid) = (0, 0);
     let cfg = FsConfig {
         uid,
         gid,
@@ -416,12 +417,48 @@ fn mount(
         args.max_fetches as usize,
         rt.handle().clone(),
     );
+    let core = Core::new(meta, blocks, cfg);
+    let served = serve(core, args, &rt, reporter, libraries.len());
+    if let Err(e) = rt.block_on(client.logout()) {
+        warn!(error = e.chain(), "logout failed");
+    }
+    served
+}
+
+/// Check the mount point: an existing, empty directory.
+#[cfg(unix)]
+fn check_mountpoint(path: &std::path::Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("mount point {} does not exist", path.display()))?;
+    if !meta.is_dir() {
+        bail!("mount point {} is not a directory", path.display());
+    }
+    let mut entries = std::fs::read_dir(path)
+        .with_context(|| format!("cannot read mount point {}", path.display()))?;
+    if entries.next().is_some() {
+        bail!(
+            "mount point {} is not empty (or something is already mounted there; \
+             try `fusermount3 -u {}`)",
+            path.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Mount with FUSE and serve until Ctrl-C, SIGTERM or an external unmount.
+#[cfg(unix)]
+fn serve(
+    core: jellyfs::fs::Core,
+    args: &MountArgs,
+    rt: &tokio::runtime::Runtime,
+    reporter: &mut Option<Reporter>,
+    libraries: usize,
+) -> Result<()> {
+    use jellyfs::fs::linux::JellyFsLinux;
+
     let destroyed = Arc::new(tokio::sync::Notify::new());
-    let fs = JellyFsLinux::new(
-        Core::new(meta, blocks, cfg),
-        rt.handle().clone(),
-        destroyed.clone(),
-    );
+    let fs = JellyFsLinux::new(core, rt.handle().clone(), destroyed.clone());
 
     let mut config = fuser::Config::default();
     config.mount_options = vec![
@@ -439,7 +476,7 @@ fn mount(
         .with_context(|| format!("cannot mount on {}", args.mountpoint.display()))?;
     tracing::info!(
         mountpoint = %args.mountpoint.display(),
-        libraries = libraries.len(),
+        libraries,
         cache = %jellyfs::cli::format_size(args.cache_size),
         block = %jellyfs::cli::format_size(args.block_size),
         "mounted; unmount with `fusermount3 -u {}`{}",
@@ -475,8 +512,61 @@ fn mount(
         warn!(error = %e, "session ended with an error");
     }
     tracing::info!(mountpoint = %args.mountpoint.display(), "unmounted");
-    if let Err(e) = rt.block_on(client.logout()) {
-        warn!(error = e.chain(), "logout failed");
+    Ok(())
+}
+
+/// Check the mount point: WinFsp creates it, so it must be a free drive
+/// letter (`J:`) or a folder that does not exist yet, in an existing folder.
+#[cfg(windows)]
+fn check_mountpoint(path: &std::path::Path) -> Result<()> {
+    let text = path.as_os_str().to_string_lossy();
+    if jellyfs::cli::is_drive_letter(&text) {
+        if std::path::Path::new(&format!("{text}\\")).exists() {
+            bail!("drive {text} is already in use; pick a free drive letter");
+        }
+        return Ok(());
     }
+    if path.exists() {
+        bail!(
+            "mount point {} already exists; give a free drive letter (e.g. J:) or a folder \
+             that does not exist yet (WinFsp creates it)",
+            path.display()
+        );
+    }
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() && !p.is_dir() => {
+            bail!("folder {} does not exist", p.display())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Mount with WinFsp and serve until Ctrl-C.
+#[cfg(windows)]
+fn serve(
+    core: jellyfs::fs::Core,
+    args: &MountArgs,
+    rt: &tokio::runtime::Runtime,
+    _reporter: &mut Option<Reporter>,
+    libraries: usize,
+) -> Result<()> {
+    let mount = jellyfs::fs::windows::mount(
+        core,
+        rt.handle().clone(),
+        &args.mountpoint,
+        Duration::from_secs(args.metadata_ttl),
+    )?;
+    tracing::info!(
+        mountpoint = %args.mountpoint.display(),
+        libraries,
+        cache = %jellyfs::cli::format_size(args.cache_size),
+        block = %jellyfs::cli::format_size(args.block_size),
+        "mounted; unmount with Ctrl-C"
+    );
+    rt.block_on(tokio::signal::ctrl_c())
+        .context("cannot wait for Ctrl-C")?;
+    tracing::info!("Ctrl-C received, unmounting");
+    drop(mount);
+    tracing::info!(mountpoint = %args.mountpoint.display(), "unmounted");
     Ok(())
 }

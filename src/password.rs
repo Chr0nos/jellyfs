@@ -4,12 +4,10 @@
 
 use std::fs;
 use std::io::{self, BufRead, IsTerminal};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use secrecy::SecretString;
 use thiserror::Error;
-use tracing::warn;
 
 #[derive(Debug, Error)]
 pub enum PasswordError {
@@ -37,21 +35,28 @@ pub fn read_password(
     }
 }
 
-/// First line of `path`, trailing newline removed. Warns if group or others
-/// have any access to the file.
+/// First line of `path`, trailing newline removed. On Unix, warns if group or
+/// others have any access to the file.
 pub fn from_file(path: &Path) -> Result<SecretString, PasswordError> {
     let file_err = |source| PasswordError::File {
         path: path.display().to_string(),
         source,
     };
     let meta = fs::metadata(path).map_err(file_err)?;
-    if is_insecure_mode(meta.permissions().mode()) {
-        warn!(
-            path = %path.display(),
-            mode = format!("{:04o}", meta.permissions().mode() & 0o7777),
-            "password file is accessible by other users; use chmod 600"
-        );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use tracing::warn;
+        if is_insecure_mode(meta.permissions().mode()) {
+            warn!(
+                path = %path.display(),
+                mode = format!("{:04o}", meta.permissions().mode() & 0o7777),
+                "password file is accessible by other users; use chmod 600"
+            );
+        }
     }
+    #[cfg(not(unix))]
+    let _ = meta;
     let file = fs::File::open(path).map_err(file_err)?;
     match first_line(io::BufReader::new(file)).map_err(file_err)? {
         Some(pw) => Ok(pw),

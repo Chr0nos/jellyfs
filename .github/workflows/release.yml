@@ -1,0 +1,62 @@
+name: Release
+
+# Push a tag such as v0.2.0 to build jellyfs.exe and attach it to a GitHub
+# release of that name. Run it by hand to only build the exe (downloadable
+# from the run's artifacts).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      TARGET: x86_64-pc-windows-msvc
+      ASSET: jellyfs-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: cargo build --release --locked --target $env:TARGET
+      - name: Check that the C runtime is linked statically
+        run: |
+          $exe = "target/$env:TARGET/release/jellyfs.exe"
+          if (Select-String -Path $exe -Pattern 'vcruntime140.dll' -SimpleMatch -Quiet) {
+            throw "jellyfs.exe depends on vcruntime140.dll"
+          }
+          & $exe --version
+          Copy-Item $exe $env:ASSET
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jellyfs-windows-x86_64
+          path: jellyfs-windows-x86_64.exe
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release, or update its files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.exe > SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --generate-notes
+          fi

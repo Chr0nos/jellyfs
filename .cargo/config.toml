@@ -1,0 +1,8 @@
+# Windows builds link the C runtime statically: jellyfs.exe needs no Visual
+# C++ redistributable (WinFsp itself must still be installed). Linux builds
+# are unaffected.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

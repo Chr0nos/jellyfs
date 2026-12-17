@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # bindgen (winfsp-sys) needs libclang; the runner ships LLVM here.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install WinFsp
+        run: choco install winfsp -y --no-progress
+      - run: cargo clippy --all-targets --features e2e -- -D warnings
+      - run: cargo test --locked
+      - name: Mount with WinFsp (end-to-end)
+        run: cargo test --locked --features e2e --test e2e_windows

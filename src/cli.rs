@@ -85,14 +85,20 @@ pub struct MountArgs {
     pub common: CommonArgs,
 
     /// Existing empty folder to mount on.
+    #[cfg_attr(
+        windows,
+        arg(help = "Drive letter (e.g. J:) or a folder that does not exist yet, to mount on")
+    )]
     pub mountpoint: PathBuf,
 
     /// Run in the background: return once the mount is live, log to
     /// ~/.local/state/jellyfs/jellyfs.log. Default: stay in the foreground.
+    #[cfg(unix)]
     #[arg(short = 'd', long)]
     pub detach: bool,
 
     /// Allow other users to access the mount (needs `user_allow_other` in /etc/fuse.conf).
+    #[cfg(unix)]
     #[arg(long)]
     pub allow_other: bool,
 
@@ -267,6 +273,12 @@ pub fn parse_server_url(s: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// `J:`-style drive letter (a Windows mount point).
+pub fn is_drive_letter(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +312,7 @@ mod tests {
         assert_eq!(m.cache_size, 512 * MIB);
         assert_eq!(m.readahead, 2);
         assert_eq!(m.max_fetches, 8);
+        #[cfg(unix)]
         assert!(!m.detach && !m.allow_other);
         assert!(m.libraries.is_empty());
     }
@@ -385,25 +398,33 @@ mod tests {
 
     #[test]
     fn detach_and_sizes_on_command_line() {
-        let cli = parse(&[
+        let mut args = vec![
             "jellyfs",
             "mount",
             "--server",
             "h",
             "--username",
             "a",
-            "-d",
             "--cache-size",
             "4gb",
             "--block-size",
             "8M",
             "/m",
-        ])
-        .unwrap();
-        let Command::Mount(m) = cli.command else {
+        ];
+        let Command::Mount(m) = parse(&args).unwrap().command else {
             panic!("not mount")
         };
-        assert!(m.detach);
+        args.insert(6, "-d");
+        // `--detach` exists on Unix only.
+        #[cfg(unix)]
+        {
+            let Command::Mount(d) = parse(&args).unwrap().command else {
+                panic!("not mount")
+            };
+            assert!(d.detach && !m.detach);
+        }
+        #[cfg(not(unix))]
+        assert!(parse(&args).is_err());
         assert_eq!(m.cache_size, 4 * 1024 * MIB);
         assert_eq!(m.block_size, 8 * MIB);
         assert!(
@@ -420,6 +441,16 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn drive_letters() {
+        assert!(is_drive_letter("J:"));
+        assert!(is_drive_letter("z:"));
+        assert!(!is_drive_letter("J:\\"));
+        assert!(!is_drive_letter("JJ"));
+        assert!(!is_drive_letter("1:"));
+        assert!(!is_drive_letter("C:\\media"));
     }
 
     #[test]

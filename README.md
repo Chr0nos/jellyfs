@@ -1,7 +1,7 @@
 # jellyfs
 
-`jellyfs` mounts a [Jellyfin](https://jellyfin.org) library as a **read-only FUSE filesystem** on
-Linux. Players (mpv, VLC, Kodi) and ordinary tools (`ls`, `cp`, `find`) see movies, episodes and
+`jellyfs` mounts a [Jellyfin](https://jellyfin.org) library as a **read-only filesystem** on
+Linux (FUSE) and Windows ([WinFsp](https://winfsp.dev)). Players (mpv, VLC, Kodi) and ordinary tools (`ls`, `cp`, `find`) see movies, episodes and
 music as local files. Nothing is downloaded ahead of time, nothing is transcoded, and seeking is fast.
 
 ```
@@ -48,11 +48,11 @@ music as local files. Nothing is downloaded ahead of time, nothing is transcoded
 
 ```mermaid
 flowchart LR
-    app["mpv / cp / ls"] -- "open, read, readdir" --> kernel["Linux kernel<br/>(FUSE)"]
+    app["mpv / cp / ls"] -- "open, read, readdir" --> kernel["Linux kernel (FUSE)<br/>or Windows (WinFsp)"]
     kernel --> cb
 
     subgraph jellyfs["jellyfs process"]
-        cb["FUSE callback"] --> hit{"In cache?"}
+        cb["filesystem callback"] --> hit{"In cache?"}
         hit -- yes --> reply["Reply to the kernel"]
         hit -- no --> task["tokio task"]
         task --> store["Store in cache"] --> reply
@@ -140,7 +140,10 @@ whole mount, including a plain `ls` in another terminal. So:
 | Generic libraries (mixed, home videos) | folders as they are on the server |
 
 `/` in names becomes `∕` (U+2215), and names are truncated to 255 bytes. Duplicate names in a
-folder get ` (2)`, ` (3)`… before the extension. Inodes are stable hashes of the Jellyfin ids,
+folder get ` (2)`, ` (3)`… before the extension. On Windows, the characters Windows forbids become
+their full-width look-alikes (`Star Wars: Episode IV` → `Star Wars： Episode IV`, likewise
+`< > " \ | ? *`), reserved device names get a `_` (`CON` → `CON_`), and names that differ only
+by case count as duplicates, since Windows names ignore case. Inodes are stable hashes of the Jellyfin ids,
 so a file keeps the same inode across mounts.
 
 With `--original-names` (on `mount` and `tree`), folders and files take the names they have on
@@ -179,9 +182,11 @@ server returns an error instead of hanging the program that reads.
 
 ## Requirements
 
-- Linux with FUSE 3: the `fuse3` package (`fusermount3` must exist) and access to `/dev/fuse`.
+- Linux with FUSE 3: the `fuse3` package (`fusermount3` must exist) and access to `/dev/fuse`;
+  or Windows 10/11 (x64) with [WinFsp](https://winfsp.dev/rel/) installed.
 - A Jellyfin server **12.0 or later**. Older servers are refused with a clear message.
-- A Rust stable toolchain to build.
+- A Rust stable toolchain to build (on Windows also Visual Studio's C++ build tools and LLVM,
+  for `winfsp-sys`'s bindings), unless you use a release `.exe`.
 - Optional: for `--allow-other` (other users, such as a media-center account, reading the
   mount), uncomment `user_allow_other` in `/etc/fuse.conf`.
 
@@ -205,6 +210,11 @@ make install PREFIX=~/.local           # or for your user only
 ```
 
 `make help` lists every target (`test`, `e2e`, `lint`, `check`, `package`, `uninstall`…).
+
+On Windows, install [WinFsp](https://winfsp.dev/rel/) once, then download
+`jellyfs-windows-x86_64.exe` from the [GitHub releases](https://github.com/Chr0nos/jellyfs/releases).
+It is a single static executable: no Visual C++ runtime to install. To build it yourself:
+`cargo build --release` gives `target\release\jellyfs.exe`.
 
 ## Usage
 
@@ -259,7 +269,18 @@ mpv "/mnt/jellyfin/Movies/Dune (2021)/Dune (2021).mkv"
 By default `mount` stays in the foreground and logs to the terminal. `Ctrl-C`, `SIGTERM` or
 `fusermount3 -u /mnt/jellyfin` from elsewhere unmounts, logs out of Jellyfin and exits.
 
-**Background mode.** With `--detach` (`-d`), `mount` asks for the password, then returns once the
+**On Windows**, mount on a free drive letter, or on a folder that does not exist yet (WinFsp
+creates it):
+
+```powershell
+jellyfs.exe mount --server https://jellyfin.example.org --username alice J:
+# then open J:\Movies in Explorer, or: mpv "J:\Movies\Dune (2021)\Dune (2021).mkv"
+```
+
+`Ctrl-C` unmounts. `--detach` and `--allow-other` exist on Linux only; on Windows, run it in its
+own terminal or as a scheduled task. The device id lives in `%LOCALAPPDATA%\jellyfs\data`.
+
+**Background mode** (Linux). With `--detach` (`-d`), `mount` asks for the password, then returns once the
 mount is live, printing the background process id. Errors (wrong password, server unreachable,
 mount point busy) are still printed in the terminal, with exit code 1. Logs go to
 `~/.local/state/jellyfs/jellyfs.log`. Unmount with `fusermount3 -u /mnt/jellyfin`.
@@ -361,9 +382,9 @@ Shared by every command:
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `<MOUNTPOINT>` | required | Existing empty folder |
-| `-d`, `--detach` | off | Run in the background once the mount is live (default: foreground) |
-| `--allow-other` | off | Let other users read the mount (needs `user_allow_other`) |
+| `<MOUNTPOINT>` | required | Linux: existing empty folder. Windows: free drive letter (`J:`) or a folder that does not exist yet |
+| `-d`, `--detach` | off | Linux only. Run in the background once the mount is live (default: foreground) |
+| `--allow-other` | off | Linux only. Let other users read the mount (needs `user_allow_other`) |
 | `--library <NAME>` | all | Only expose this library, by name or id; repeatable |
 | `--original-names` | off | Name folders and files as on the server's disk (see [Naming rules](#naming-rules)) |
 | `--read-endpoint <stream\|download>` | `stream` | `/Videos/{id}/stream?static=true` or `/Items/{id}/Download` |
@@ -377,13 +398,16 @@ Shared by every command:
 
 `--log-level` applies to jellyfs only, with dependencies kept at `warn`. `RUST_LOG` is used as-is
 when `--log-level` is absent. At `debug`, each HTTP request is logged (method, path, status,
-duration); at `trace`, each FUSE operation.
+duration); at `trace`, each filesystem operation.
 
 ## Project organization
 
 ```
 jellyfs/
 ├── Cargo.toml
+├── build.rs                # Windows: delay-load WinFsp's DLL
+├── .cargo/config.toml      # Windows: static C runtime
+├── .github/workflows/      # CI (Linux, Windows with a WinFsp mount) and release (.exe)
 ├── LICENSE                 # MIT
 ├── Makefile                # build, test, lint, install, package shortcuts (`make help`)
 ├── README.md
@@ -393,7 +417,7 @@ jellyfs/
 │   ├── cli.rs              # clap arguments, env vars, server URL parsing
 │   ├── password.rs         # password from --password-file or stdin (SecretString)
 │   ├── state.rs            # state directory, stable device id, hostname
-│   ├── daemon.rs           # --detach: fork, setsid, report the mount result to the parent
+│   ├── daemon.rs           # --detach (Unix): fork, setsid, report the mount result to the parent
 │   ├── jellyfin/
 │   │   ├── mod.rs
 │   │   ├── client.rs       # auth, retries, re-login on 401, paginated /Items, size probe
@@ -401,7 +425,10 @@ jellyfs/
 │   ├── tree.rs             # Jellyfin items → named nodes, sanitizing, collisions, inodes
 │   ├── meta_cache.rs       # inode → node table, folder listings with TTL, one load per folder
 │   ├── block_cache.rs      # data blocks, LRU under a byte budget, shared downloads, read-ahead
-│   └── fs.rs               # impl fuser::Filesystem: cached answers or tokio tasks, EROFS
+│   └── fs/
+│       ├── mod.rs          # Core: lookups, path resolution, handles, reads with read-ahead
+│       ├── linux.rs        # JellyFsLinux: impl fuser::Filesystem, cached answers or tokio tasks
+│       └── windows.rs      # JellyFsWindows: WinFsp FileSystemContext, mount and DLL loading
 ├── examples/
 │   └── api_dump.rs         # dev tool: log in and print the raw JSON of one GET
 ├── packaging/
@@ -409,7 +436,9 @@ jellyfs/
 └── tests/
     ├── fixtures/           # JSON trimmed from real Jellyfin 12.4 responses
     ├── integration.rs      # fake Jellyfin server (wiremock): auth, pagination, retries, probe
+    ├── common/             # the fake Jellyfin server of the end-to-end tests
     ├── e2e.rs              # `--features e2e`: real FUSE mounts against the fake server
+    ├── e2e_windows.rs      # `--features e2e` on Windows: a real WinFsp mount
     └── real_server.rs      # ignored by default: library queries against a real server
 ```
 
@@ -418,8 +447,8 @@ How the pieces depend on each other:
 ```
 main.rs ──► cli, password, state ──► jellyfin::client ──► jellyfin::model
    │
-   └──► fs.rs ──► meta_cache ──► tree ──► jellyfin::client
-              └─► block_cache ─────────► jellyfin::client
+   └──► fs::linux / fs::windows ──► fs::Core ──► meta_cache ──► tree ──► jellyfin::client
+                                              └─► block_cache ─────────► jellyfin::client
 ```
 
 - **`lib.rs` vs `main.rs`.** The library holds all logic and uses `thiserror` error types
@@ -459,7 +488,15 @@ Tests come in three levels:
   `fusermount3`): the real binary mounted in a temporary folder against the fake server,
   checking `ls -R`, the SHA-256 of a file read with `cat`, a seek with `dd`, `touch`/`rm`/`echo >`/
   `mkdir` failing with "Read-only file system", and, with the server stopped, a read failing
-  within `--read-timeout` + 5 s followed by a clean unmount.
+  within `--read-timeout` + 5 s followed by a clean unmount. On Windows,
+  `cargo test --features e2e --test e2e_windows` (needs WinFsp) mounts the real binary on a new
+  folder and checks the listing (with a `:` turned into `：`), the SHA-256 of the file, a seek,
+  a case-insensitive open and refused writes.
+
+**CI and releases.** GitHub Actions runs the checks on Linux, and on Windows the tests plus the
+WinFsp end-to-end test (`.github/workflows/ci.yml`). Pushing a tag such as `v0.2.0` builds the
+static `jellyfs-windows-x86_64.exe` and attaches it, with a `SHA256SUMS` file, to a GitHub
+release of that name (`.github/workflows/release.yml`).
 
 To see what jellyfs sends, run with `--log-level debug`. Secrets are never printed, so the output
 is safe to share.
@@ -475,9 +512,10 @@ is safe to share.
 | M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | done |
 | M5 Polish | background mode (`--detach`), sizes with units, end-to-end tests, systemd example | done |
 | Music | music libraries: artists, albums, disc folders, tracks read from `/Audio/{id}/stream` | done |
+| Windows | WinFsp frontend, Windows-safe names, static `.exe` built and released by GitHub Actions | in progress |
 
 Out of scope: writing, transcoding, books, audiobooks, photos, playlists, collections, external
-subtitles, playback progress reporting, macOS and Windows, and a persistent disk cache.
+subtitles, playback progress reporting, macOS (for now), and a persistent disk cache.
 
 ## License
 

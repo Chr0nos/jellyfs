@@ -1,13 +1,16 @@
 //! The mounted filesystem: a platform-neutral [`Core`] (metadata lookups, open
 //! handles, reads with read-ahead, all within the per-operation deadline) and
 //! one frontend per platform that adapts it to the kernel interface:
-//! [`linux::JellyFsLinux`] (FUSE, via fuser).
+//! [`linux::JellyFsLinux`] (FUSE, via fuser) and [`windows::JellyFsWindows`]
+//! (WinFsp).
 //!
 //! Errors are `errno` values (`libc::E*`); each frontend maps them to its own
 //! error type.
 
 #[cfg(unix)]
 pub mod linux;
+#[cfg(windows)]
+pub mod windows;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -219,6 +222,18 @@ pub fn read_range(offset: u64, size: u32, file_size: u64) -> Option<(u64, u64)> 
     Some((offset, end))
 }
 
+/// `t` as a Windows `FILETIME`: 100 ns intervals since 1601-01-01 UTC
+/// (0 for times before that).
+pub fn filetime(t: SystemTime) -> u64 {
+    /// 1601-01-01 to 1970-01-01, in 100 ns intervals.
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let ticks = |d: Duration| u64::try_from(d.as_nanos() / 100).unwrap_or(u64::MAX);
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH_AS_FILETIME.saturating_add(ticks(after)),
+        Err(e) => UNIX_EPOCH_AS_FILETIME.saturating_sub(ticks(e.duration())),
+    }
+}
+
 fn log_meta_error(ino: u64, e: &MetaError) {
     match e {
         MetaError::Api(api) => warn!(ino, error = api.chain(), "folder load failed"),
@@ -228,7 +243,22 @@ fn log_meta_error(ino: u64, e: &MetaError) {
 
 #[cfg(test)]
 mod tests {
-    use super::read_range;
+    use super::{filetime, read_range};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn filetimes() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert_eq!(filetime(epoch), 116_444_736_000_000_000);
+        // 2021-01-01T00:00:00Z
+        let t = epoch + Duration::from_secs(1_609_459_200);
+        assert_eq!(filetime(t), 132_539_328_000_000_000);
+        assert_eq!(
+            filetime(epoch + Duration::from_nanos(150)),
+            116_444_736_000_000_001
+        );
+        assert_eq!(filetime(epoch - Duration::from_secs(400 * 366 * 86_400)), 0);
+    }
 
     #[test]
     fn read_ranges() {

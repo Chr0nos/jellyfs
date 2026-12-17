@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// `$XDG_STATE_HOME/jellyfs`, usually `~/.local/state/jellyfs`.
+/// `$XDG_STATE_HOME/jellyfs`, usually `~/.local/state/jellyfs`; on Windows
+/// (no state directory there) `%LOCALAPPDATA%\jellyfs\data`.
 pub fn state_dir() -> Result<PathBuf> {
     directories::ProjectDirs::from("", "", "jellyfs")
-        .and_then(|d| d.state_dir().map(Path::to_path_buf))
+        .map(|d| {
+            d.state_dir()
+                .unwrap_or_else(|| d.data_local_dir())
+                .to_path_buf()
+        })
         .context("cannot determine the state directory (is $HOME set?)")
 }
 
@@ -29,6 +34,26 @@ pub fn load_or_create_device_id(dir: &Path) -> Result<String> {
     Ok(id)
 }
 
+#[cfg(unix)]
+fn raw_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is valid for buf.len() bytes; gethostname NUL-terminates on success
+    // (we also bound the search for NUL to the buffer).
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The computer name, as Windows exposes it to every process.
+#[cfg(not(unix))]
+fn raw_hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
 fn is_valid_device_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
@@ -36,17 +61,7 @@ fn is_valid_device_id(s: &str) -> bool {
 /// The machine's hostname, reduced to characters safe inside the
 /// `Authorization` header's quoted values.
 pub fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: buf is valid for buf.len() bytes; gethostname NUL-terminates on success
-    // (we also bound the search for NUL to the buffer).
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    let raw = if rc == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).into_owned()
-    } else {
-        String::new()
-    };
-    let clean: String = raw
+    let clean: String = raw_hostname()
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || "-._".contains(c) {
