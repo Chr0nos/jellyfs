@@ -1,6 +1,6 @@
 //! Serde structs for the Jellyfin API, limited to the fields jellyfs reads.
 //! Checked against the OpenAPI spec of Jellyfin 12.4.0 (`<server>/api-docs/openapi.json`);
-//! the routes and fields used are the same in 10.11.
+//! the routes and fields used are the same from 10.9 on.
 
 use serde::Deserialize;
 

@@ -29,8 +29,9 @@ use super::model::{
 
 pub const CLIENT_NAME: &str = "jellyfs";
 /// Oldest supported server, as `(major, minor)`. The routes and fields jellyfs
-/// uses are the same in 10.11 and 12.x (12.0 followed 10.11 in the numbering).
-pub const MIN_VERSION: (u32, u32) = (10, 11);
+/// uses are the same from 10.9 to 12.x (12.0 followed 10.11 in the numbering);
+/// 10.9 introduced `/UserViews` and `/Items?userId=`.
+pub const MIN_VERSION: (u32, u32) = (10, 9);
 /// Items per page for `GET /Items`.
 pub const PAGE_SIZE: u32 = 500;
 /// Pages of `GET /Items` fetched at once after the first one.

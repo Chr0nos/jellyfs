@@ -58,7 +58,7 @@ flowchart LR
         task --> store["Store in cache"] --> reply
     end
 
-    subgraph server["Jellyfin 10.11 or 12.x"]
+    subgraph server["Jellyfin 10.9 or later"]
         api["REST API"]
     end
 
@@ -184,7 +184,7 @@ server returns an error instead of hanging the program that reads.
 
 - Linux with FUSE 3: the `fuse3` package (`fusermount3` must exist) and access to `/dev/fuse`;
   or Windows 10/11 (x64) with [WinFsp](https://winfsp.dev/rel/) installed.
-- A Jellyfin server **10.11 or later** (10.11.x and 12.x; 12.0 came right after 10.11). Older servers are refused with a clear message.
+- A Jellyfin server **10.9 or later** (10.9, 10.10, 10.11 and 12.x; 12.0 came right after 10.11). Older servers are refused with a clear message.
 - A Rust stable toolchain to build, unless you use a release `.exe` (see [Windows](#windows)
   for building on or for Windows).
 - Optional: for `--allow-other` (other users, such as a media-center account, reading the
@@ -269,7 +269,7 @@ Libraries: 3
 ```
 
 `check` exits with a non-zero code and a readable message if the server is unreachable, is not
-Jellyfin, is older than 10.11, or rejects the credentials.
+Jellyfin, is older than 10.9, or rejects the credentials.
 
 The server URL may be `http://` or `https://`, with an optional base path when Jellyfin sits
 behind a reverse proxy (`https://example.org/jellyfin`). Without a scheme, `http://` is assumed.
