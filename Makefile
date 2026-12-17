@@ -8,7 +8,7 @@ DESTDIR ?=
 
 BIN := target/release/jellyfs
 
-.PHONY: all build debug test e2e fmt fmt-check clippy lint check install uninstall package clean help
+.PHONY: all build debug test e2e fmt fmt-check clippy lint check install uninstall package clean fclean help
 
 all: build ## Build the release binary (default)
 
@@ -48,8 +48,13 @@ uninstall: ## Remove what `install` installed
 package: ## Build the Arch Linux package (packaging/archlinux)
 	cd packaging/archlinux && makepkg -f
 
-clean: ## Remove build outputs
+clean: ## Remove jellyfs's own build outputs, keep the compiled dependencies
+	$(CARGO) clean --package jellyfs
+	$(CARGO) clean --package jellyfs --release
+
+fclean: ## Remove every build output, dependencies included, and makepkg's files
 	$(CARGO) clean
+	cd packaging/archlinux && rm -rf src pkg jellyfs *.pkg.tar*
 
 help: ## List the targets
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
