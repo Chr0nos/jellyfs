@@ -20,7 +20,7 @@ WIN_ENV    := PATH="$(LLVM_MINGW)/bin:$$PATH" \
 	AR_x86_64_pc_windows_gnullvm=llvm-ar \
 	BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnullvm="--sysroot=$(LLVM_MINGW)/generic-w64-mingw32 -I$(LLVM_MINGW)/generic-w64-mingw32/include"
 
-.PHONY: all build debug test e2e fmt fmt-check clippy lint check install uninstall package archinstall windows-setup windows windows-lint windows-test clean fclean help
+.PHONY: all build debug test e2e fmt fmt-check clippy lint check install uninstall package archinstall warn-uncommitted windows-setup windows windows-lint windows-test clean fclean help
 
 all: build ## Build the release binary (default)
 
@@ -57,11 +57,25 @@ uninstall: ## Remove what `install` installed
 	rm -f "$(DESTDIR)$(BINDIR)/jellyfs" "$(DESTDIR)$(DOCDIR)/README.md"
 	-rmdir "$(DESTDIR)$(DOCDIR)" 2>/dev/null
 
-package: ## Build the Arch Linux package (packaging/archlinux)
-	cd packaging/archlinux && makepkg -f
+# makepkg builds the checkout's HEAD commit (uncommitted changes are left out),
+# from a copy of the PKGBUILD in target/makepkg: its clones, build tree and
+# package go there, and its pkgver rewrite does not touch the tracked PKGBUILD.
+MAKEPKG_DIR := target/makepkg
+MAKEPKG_LOCAL = mkdir -p $(MAKEPKG_DIR) && \
+	cp packaging/archlinux/PKGBUILD $(MAKEPKG_DIR)/ && \
+	cd $(MAKEPKG_DIR) && \
+	JELLYFS_GIT_SOURCE="git+file://$(CURDIR)\#commit=$$(git rev-parse HEAD)" \
+	makepkg
 
-archinstall: ## Build the Arch Linux package and install it with pacman (asks for sudo)
-	cd packaging/archlinux && makepkg -sif
+warn-uncommitted:
+	@git diff --quiet HEAD -- . ':!packaging/archlinux/PKGBUILD' || \
+		echo "warning: uncommitted changes are not packaged, only HEAD ($$(git rev-parse --short HEAD))"
+
+package: warn-uncommitted ## Build the Arch Linux package from this checkout's HEAD
+	$(MAKEPKG_LOCAL) -f
+
+archinstall: warn-uncommitted ## Build the Arch package from this checkout's HEAD and install it (sudo)
+	$(MAKEPKG_LOCAL) -sif
 
 windows-setup: ## Add rustup's Windows target (llvm-mingw must be in $(LLVM_MINGW))
 	rustup target add $(WIN_TARGET)

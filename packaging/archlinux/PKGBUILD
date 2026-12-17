@@ -1,9 +1,9 @@
 # Maintainer: Sebastien Nicolet
 #
 # Builds the latest master of https://github.com/Chr0nos/jellyfs.
-# Local or unpushed commits are not packaged.
 #
-#   make archinstall                   # from the repository root
+#   make archinstall                   # from the repository root: builds the
+#                                      # local checkout's HEAD instead (see below)
 #   yay -Bi packaging/archlinux        # build and install with yay
 #   cd packaging/archlinux && makepkg -si
 
@@ -20,7 +20,9 @@ makedepends=('cargo' 'git')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 options=('!lto' '!debug')
-source=("$_pkgname::git+https://github.com/Chr0nos/jellyfs.git#branch=master")
+# `make package` / `make archinstall` set JELLYFS_GIT_SOURCE to the local
+# checkout's HEAD commit, so committed but unpushed work is packaged too.
+source=("$_pkgname::${JELLYFS_GIT_SOURCE:-git+https://github.com/Chr0nos/jellyfs.git#branch=master}")
 # A VCS source that follows a branch has no fixed checksum.
 sha256sums=('SKIP')
 

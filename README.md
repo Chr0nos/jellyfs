@@ -192,12 +192,16 @@ server returns an error instead of hanging the program that reads.
 
 ## Installation
 
-On Arch Linux, `packaging/archlinux/PKGBUILD` builds the `jellyfs-git` package from the
-latest `master` on GitHub (`/usr/bin/jellyfs`, depends on `fuse3`):
+On Arch Linux, `packaging/archlinux/PKGBUILD` builds the `jellyfs-git` package
+(`/usr/bin/jellyfs`, depends on `fuse3`):
 
 ```sh
-make archinstall                       # or: yay -Bi packaging/archlinux
+make archinstall            # the commit checked out here (HEAD), pushed or not
+yay -Bi packaging/archlinux # the latest master on GitHub
 ```
+
+`make archinstall` (and `make package`, which only builds) packages HEAD: uncommitted changes are
+left out, with a warning. It works in `target/makepkg/`, so the tracked PKGBUILD stays untouched.
 
 Elsewhere, with `make` (or plain Cargo):
 
