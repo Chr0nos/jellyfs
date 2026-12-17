@@ -16,8 +16,8 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 │   └── The Expanse (2015)/
 │       ├── S00/
 │       └── S01/
-│           ├── S01E01 - Dulcinea.mkv
-│           └── S01E09-E10 - Critical Mass.mkv
+│           ├── The Expanse (2015) S01E01 - Dulcinea.mkv
+│           └── The Expanse (2015) S01E09-E10 - Critical Mass.mkv
 └── Home videos/
 ```
 
@@ -40,25 +40,33 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 
 ### The big picture
 
-```
- mpv / cp / ls                       jellyfs process                         Jellyfin 12.x
- ─────────────                ───────────────────────────────                ─────────────
- open/read  ──► kernel ──►    FUSE callback (one thread)
-                 FUSE           │ data in cache? ── yes ──► reply at once
-                                │ no
-                                ▼
-                              tokio task ──── HTTP, Authorization header ──► REST API
-                                │  directory: GET /Items?parentId=…            (JSON)
-                                │  file data: GET /Videos/{id}/stream          (Range)
-                                ▼
-                              cache result, reply to the kernel
+```mermaid
+flowchart LR
+    app["mpv / cp / ls"] -- "open, read, readdir" --> kernel["Linux kernel<br/>(FUSE)"]
+    kernel --> cb
+
+    subgraph jellyfs["jellyfs process"]
+        cb["FUSE callback"] --> hit{"In cache?"}
+        hit -- yes --> reply["Reply to the kernel"]
+        hit -- no --> task["tokio task"]
+        task --> store["Store in cache"] --> reply
+    end
+
+    subgraph server["Jellyfin 12.x"]
+        api["REST API"]
+    end
+
+    task -- "folders: GET /Items?parentId=… (JSON)" --> api
+    task -- "file data: GET /Videos/{id}/stream (Range)" --> api
+    reply --> kernel
 ```
 
 Two ideas carry the whole design:
 
 1. **The directory tree comes from the Jellyfin REST API.** The mount root holds one folder per
    library. Below that, folders and files are built from Jellyfin items (movies, series, seasons,
-   episodes) and named after their metadata, not after the paths on the server's disk.
+   episodes) and named after their metadata, not after the paths on the server's disk (unless
+   `--original-names` is given).
 2. **Every `read` becomes an HTTP `Range` request on the original file.** jellyfs asks for the
    original file (`static=true`), never a transcode, so the bytes you read are the bytes on the
    server.
@@ -118,7 +126,7 @@ whole mount, including a plain `ls` in another terminal. So:
 | Movie file | `Name (Year).ext`, or `Name (Year) - <version>.ext` with several versions |
 | Series folder | `Name (Year)` |
 | Season folder | `S01` (`S00` for specials), or Jellyfin's season name when it has no number |
-| Episode file | `S01E01 - Title.ext`; multi-episode `S01E09-E10 - Title.ext` |
+| Episode file | `<Series folder> S01E01 - Title.ext`; multi-episode `<Series folder> S01E09-E10 - Title.ext` |
 | Generic libraries (mixed, home videos) | folders as they are on the server |
 
 `/` in names becomes `∕` (U+2215), and names are truncated to 255 bytes. Duplicate names in a
@@ -127,7 +135,7 @@ so a file keeps the same inode across mounts.
 
 With `--original-names` (on `mount` and `tree`), folders and files take the names they have on
 the server's disk, from Jellyfin's `Path`: `2.Broke.Girls.2011.S01E01.MULTi.1080p.mkv` rather
-than `S01E01 - Pilot.mkv`. The layout stays the same (library, then one folder per movie or
+than `2 Broke Girls (2011) S01E01 - Pilot.mkv`. The layout stays the same (library, then one folder per movie or
 series, then seasons), so:
 
 - each movie still gets its own folder, named after the folder that holds its file; when several

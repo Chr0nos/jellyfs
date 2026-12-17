@@ -415,12 +415,13 @@ async fn missing_size_is_probed_or_dropped() {
     let dir = DirKind::Season {
         id: "season".into(),
         index: Some(1),
+        show: Some("Example Show (2020)".into()),
     };
     let entries = load_children(&c, &dir, &ListingOptions::default())
         .await
         .unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "S01E01 - Movie 1.mkv");
+    assert_eq!(entries[0].name, "Example Show (2020) S01E01 - Movie 1.mkv");
     assert!(matches!(&entries[0].kind, EntryKind::File(f) if f.size == 123456));
 }
 

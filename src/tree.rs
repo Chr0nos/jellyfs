@@ -82,10 +82,14 @@ pub enum DirKind {
     },
     Show {
         id: String,
+        /// The show's folder name, which its episode files start with.
+        name: String,
     },
     Season {
         id: String,
         index: Option<i32>,
+        /// The show's folder name, which episode files start with.
+        show: Option<String>,
     },
     /// Generic folder, children by `parentId`.
     Folder {
@@ -250,6 +254,10 @@ fn finalize(mut cands: Vec<Candidate>) -> Vec<Entry> {
         }
         used.insert(name.clone());
         let kind = match c.kind {
+            CandidateKind::Dir(DirKind::Show { id, .. }) => EntryKind::Dir(DirKind::Show {
+                id,
+                name: name.clone(),
+            }),
             CandidateKind::Dir(d) => EntryKind::Dir(d),
             CandidateKind::File {
                 item_id,
@@ -367,19 +375,31 @@ pub fn season_name(item: &BaseItem) -> String {
     }
 }
 
-/// `S01E02 - Name`, `S01E09-E10 - Name`, or `Name` when numbers are missing.
-/// `season_index` is used when the episode has no `ParentIndexNumber`.
-pub fn episode_stem(item: &BaseItem, season_index: Option<i32>) -> String {
+/// `{show} S01E02 - Name`, `{show} S01E09-E10 - Name`, or `{show} - Name`
+/// when numbers are missing. `show` is the show's folder name (else the
+/// episode's `SeriesName`, else nothing); `season_index` is used when the
+/// episode has no `ParentIndexNumber`.
+pub fn episode_stem(item: &BaseItem, season_index: Option<i32>, show: Option<&str>) -> String {
+    let show = show
+        .or(item.series_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let season = item.parent_index_number.or(season_index);
-    match (season, item.index_number) {
+    let numbered = match (season, item.index_number) {
         (Some(s), Some(e)) if s >= 0 && e >= 0 => {
             let mut code = format!("S{s:02}E{e:02}");
             if let Some(end) = item.index_number_end.filter(|&end| end > e) {
                 code.push_str(&format!("-E{end:02}"));
             }
-            format!("{code} - {}", item.name)
+            Some(code)
         }
-        _ => item.name.clone(),
+        _ => None,
+    };
+    match (show, numbered) {
+        (Some(show), Some(code)) => format!("{show} {code} - {}", item.name),
+        (None, Some(code)) => format!("{code} - {}", item.name),
+        (Some(show), None) => format!("{show} - {}", item.name),
+        (None, None) => item.name.clone(),
     }
 }
 
@@ -456,6 +476,8 @@ fn dir_candidate(item: &BaseItem, stem: String, kind: DirKind) -> Candidate {
 struct ListingCtx<'a> {
     /// Index of the season being listed (for episodes without one).
     season_index: Option<i32>,
+    /// Folder name of the show being listed (its seasons or episodes).
+    show: Option<&'a str>,
     /// Whether the items were fetched with their media sources.
     sources_loaded: bool,
     naming: Naming,
@@ -507,6 +529,8 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
             ctx.dir_name(item, titled_name(item)),
             DirKind::Show {
                 id: item.id.clone(),
+                // Set to the final folder name by `finalize`.
+                name: String::new(),
             },
         )],
         ItemKind::Season => vec![dir_candidate(
@@ -515,10 +539,11 @@ fn item_candidates(item: &BaseItem, ctx: ListingCtx) -> Vec<Candidate> {
             DirKind::Season {
                 id: item.id.clone(),
                 index: item.index_number,
+                show: ctx.show.map(str::to_string),
             },
         )],
         ItemKind::Episode if !is_virtual(item) => {
-            file_candidates(item, &episode_stem(item, season_index), naming)
+            file_candidates(item, &episode_stem(item, season_index, ctx.show), naming)
         }
         ItemKind::Folder | ItemKind::CollectionFolder => vec![dir_candidate(
             item,
@@ -587,13 +612,14 @@ pub fn entries_from_items(
     season_index: Option<i32>,
     naming: Naming,
 ) -> Vec<Entry> {
-    finalize(candidates(items, season_index, true, naming))
+    finalize(candidates(items, season_index, None, true, naming))
 }
 
 /// Candidates for all items of one listing.
 fn candidates(
     items: &[BaseItem],
     season_index: Option<i32>,
+    show: Option<&str>,
     sources_loaded: bool,
     naming: Naming,
 ) -> Vec<Candidate> {
@@ -603,6 +629,7 @@ fn candidates(
     };
     let ctx = ListingCtx {
         season_index,
+        show,
         sources_loaded,
         naming,
         shared_dirs: &shared_dirs,
@@ -619,7 +646,7 @@ pub async fn load_children(
     dir: &DirKind,
     opts: &ListingOptions,
 ) -> Result<Vec<Entry>, ApiError> {
-    let (items, season_index, sources_loaded) = match dir {
+    let (items, season_index, show, sources_loaded) = match dir {
         DirKind::Root => {
             let views = client.user_views().await?;
             return Ok(library_entries(&views, &opts.libraries));
@@ -646,7 +673,7 @@ pub async fn load_children(
             // Movie libraries are listed without media sources (an order of
             // magnitude faster); each movie folder fetches its own.
             let items = client.items(id, Some(ItemKind::Movie), false).await?;
-            (items, None, false)
+            (items, None, None, false)
         }
         DirKind::Library {
             id,
@@ -654,23 +681,26 @@ pub async fn load_children(
         } => {
             // Shows have no media sources: the light query is enough.
             let items = client.items(id, Some(ItemKind::Show), false).await?;
-            (items, None, true)
+            (items, None, None, true)
         }
         DirKind::Library {
             id,
             kind: LibraryKind::Generic,
         }
-        | DirKind::Show { id }
         | DirKind::Folder { id } => {
             let items = client.items(id, None, true).await?;
-            (items, None, true)
+            (items, None, None, true)
         }
-        DirKind::Season { id, index } => {
+        DirKind::Show { id, name } => {
             let items = client.items(id, None, true).await?;
-            (items, *index, true)
+            (items, None, Some(name.as_str()), true)
+        }
+        DirKind::Season { id, index, show } => {
+            let items = client.items(id, None, true).await?;
+            (items, *index, show.as_deref(), true)
         }
     };
-    let mut cands = candidates(&items, season_index, sources_loaded, opts.naming);
+    let mut cands = candidates(&items, season_index, show, sources_loaded, opts.naming);
     probe_missing_sizes(client, &mut cands).await;
     Ok(finalize(cands))
 }
@@ -1014,6 +1044,53 @@ mod tests {
         assert_eq!(got, ["Beach.MP4", "Future folder kind", "Holidays"]);
     }
 
+    #[test]
+    fn episodes_start_with_the_show_folder_name() {
+        // Two shows with the same title and year: the second folder gets " (2)",
+        // and that final name is what its seasons and episodes carry.
+        let mut a = item("a", ItemKind::Show, "The Expanse");
+        a.production_year = Some(2015);
+        let b = BaseItem {
+            id: "b".into(),
+            ..a.clone()
+        };
+        let shows = entries_from_items(&[a, b], None, Naming::Jellyfin);
+        let folders: Vec<_> = shows
+            .iter()
+            .map(|e| match &e.kind {
+                EntryKind::Dir(DirKind::Show { name, .. }) => (e.name.as_str(), name.as_str()),
+                k => panic!("{k:?}"),
+            })
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                ("The Expanse (2015)", "The Expanse (2015)"),
+                ("The Expanse (2015) (2)", "The Expanse (2015) (2)")
+            ]
+        );
+
+        let mut ep = item("e", ItemKind::Episode, "Dulcinea");
+        ep.index_number = Some(1);
+        ep.series_name = Some("The Expanse".into());
+        assert_eq!(
+            episode_stem(&ep, Some(1), Some("The Expanse (2015)")),
+            "The Expanse (2015) S01E01 - Dulcinea"
+        );
+        // Without a folder name: SeriesName, then nothing.
+        assert_eq!(
+            episode_stem(&ep, Some(1), None),
+            "The Expanse S01E01 - Dulcinea"
+        );
+        ep.series_name = None;
+        assert_eq!(episode_stem(&ep, Some(1), None), "S01E01 - Dulcinea");
+        ep.index_number = None;
+        assert_eq!(
+            episode_stem(&ep, Some(1), Some("X (2015)")),
+            "X (2015) - Dulcinea"
+        );
+    }
+
     // --- original names ---
 
     fn with_path(mut i: BaseItem, path: &str) -> BaseItem {
@@ -1313,7 +1390,10 @@ mod tests {
         let e = entries_from_items(&eps, Some(1), Naming::Jellyfin);
         assert_eq!(
             names(&e),
-            ["S01E01 - Pilot.mkv", "S01E02 - Second Episode.mkv"]
+            [
+                "Example Show S01E01 - Pilot.mkv",
+                "Example Show S01E02 - Second Episode.mkv"
+            ]
         );
         let seasons = entries_from_items(&fixture("seasons.json"), None, Naming::Jellyfin);
         assert_eq!(seasons.len(), 6);
