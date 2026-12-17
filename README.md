@@ -185,8 +185,8 @@ server returns an error instead of hanging the program that reads.
 - Linux with FUSE 3: the `fuse3` package (`fusermount3` must exist) and access to `/dev/fuse`;
   or Windows 10/11 (x64) with [WinFsp](https://winfsp.dev/rel/) installed.
 - A Jellyfin server **12.0 or later**. Older servers are refused with a clear message.
-- A Rust stable toolchain to build (on Windows also Visual Studio's C++ build tools and LLVM,
-  for `winfsp-sys`'s bindings), unless you use a release `.exe`.
+- A Rust stable toolchain to build, unless you use a release `.exe` (see [Windows](#windows)
+  for building on or for Windows).
 - Optional: for `--allow-other` (other users, such as a media-center account, reading the
   mount), uncomment `user_allow_other` in `/etc/fuse.conf`.
 
@@ -211,18 +211,46 @@ make install PREFIX=~/.local           # or for your user only
 
 `make help` lists every target (`test`, `e2e`, `lint`, `check`, `package`, `uninstall`…).
 
-On Windows, install [WinFsp](https://winfsp.dev/rel/) once, then download
-`jellyfs-windows-x86_64.exe` from the [GitHub releases](https://github.com/Chr0nos/jellyfs/releases).
-It is a single static executable: no Visual C++ runtime to install. To build it yourself:
-`cargo build --release` gives `target\release\jellyfs.exe`.
+### Windows
 
-To cross-build it from Linux, install rustup and [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)
-(on Arch: `llvm-mingw-w64-toolchain-ucrt-bin`, in `/opt/llvm-mingw/llvm-mingw-ucrt`; another
-location goes in `LLVM_MINGW=`), then `make windows`. It adds the Rust target when missing and
-gives a static `target/x86_64-pc-windows-gnullvm/release/jellyfs.exe`. `make windows-lint` runs
-clippy on the Windows build, and `make windows-test` runs its tests under Wine (the WinFsp mount
-itself needs real Windows; CI does that). Releases are built for `x86_64-pc-windows-msvc` on
-GitHub Actions.
+Install [WinFsp](https://winfsp.dev/rel/) once, then download `jellyfs-windows-x86_64.exe` from
+the [GitHub releases](https://github.com/Chr0nos/jellyfs/releases). It is a single static
+executable: no Visual C++ runtime to install.
+
+To build it on Windows: install [rustup](https://rustup.rs), Visual Studio's C++ build tools and
+LLVM (`winget install LLVM.LLVM`, needed by `winfsp-sys`'s bindings), then
+`cargo build --release`, which gives `target\release\jellyfs.exe`.
+
+### Cross-building the Windows exe from Linux
+
+1. Install [rustup](https://rustup.rs). On Arch, `sudo pacman -S rustup` replaces the `rust`
+   package; then:
+
+   ```sh
+   rustup default stable
+   ```
+
+2. Install [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), the Windows C toolchain. On
+   Arch it is in the AUR and lands in `/opt/llvm-mingw/llvm-mingw-ucrt`:
+
+   ```sh
+   yay -S llvm-mingw-w64-toolchain-ucrt-bin
+   ```
+
+   Installed elsewhere (for example a release tarball unpacked in `~/llvm-mingw`)? Pass its
+   folder to every `make windows*` command: `make windows LLVM_MINGW=~/llvm-mingw`.
+
+3. Build:
+
+   ```sh
+   make windows        # adds the Rust target if missing, then builds
+                       # → target/x86_64-pc-windows-gnullvm/release/jellyfs.exe (static)
+   ```
+
+Also available: `make windows-lint` (clippy on the Windows build, warnings as errors) and
+`make windows-test` (the unit and integration tests of the Windows build, run under Wine; needs
+`wine`). Wine cannot load the WinFsp driver, so the mount itself is only tested on real Windows,
+by CI. Releases are built for `x86_64-pc-windows-msvc` on GitHub Actions instead.
 
 ## Usage
 
