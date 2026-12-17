@@ -11,11 +11,11 @@
 
 pkgname=jellyfs-git
 _pkgname=jellyfs
-pkgver=0.1.0.r16.gc8f7726
+pkgver=0.1.0.r17.gce12401
 pkgrel=1
 pkgdesc="Mount a Jellyfin library as a read-only FUSE filesystem"
 arch=('x86_64' 'aarch64')
-license=('unknown')
+license=('MIT')
 depends=('fuse3' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'git')
 provides=("$_pkgname")
@@ -57,4 +57,5 @@ package() {
   cd "$_pkgname"
   install -Dm755 target/release/jellyfs "$pkgdir/usr/bin/jellyfs"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$_pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

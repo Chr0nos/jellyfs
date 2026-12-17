@@ -2,6 +2,7 @@
 name = "jellyfs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [features]
 # End-to-end tests with a real FUSE mount (need /dev/fuse and fusermount3):

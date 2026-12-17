@@ -35,6 +35,7 @@ local files. Nothing is downloaded ahead of time, nothing is transcoded, and see
 - [Project organization](#project-organization)
 - [Development](#development)
 - [Roadmap](#roadmap)
+- [License](#license)
 
 ## How it works
 
@@ -370,6 +371,7 @@ duration); at `trace`, each FUSE operation.
 ```
 jellyfs/
 ├── Cargo.toml
+├── LICENSE                 # MIT
 ├── Makefile                # build, test, lint, install, package shortcuts (`make help`)
 ├── README.md
 ├── src/
@@ -462,3 +464,7 @@ is safe to share.
 
 Out of scope for V1: writing, transcoding, music, books, photos, playlists, collections, external
 subtitles, playback progress reporting, macOS and Windows, and a persistent disk cache.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
