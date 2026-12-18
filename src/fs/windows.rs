@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::runtime::Handle;
-use tracing::trace;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use tracing::{debug, trace, warn};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -361,7 +361,13 @@ fn load_winfsp() -> Result<()> {
 
 /// `<InstallDir>\bin\winfsp-<arch>.dll`, from WinFsp's registry key.
 fn winfsp_dll() -> Option<PathBuf> {
-    for key in [w!("SOFTWARE\\WOW6432Node\\WinFsp"), w!("SOFTWARE\\WinFsp")] {
+    for (name, key) in [
+        (
+            r"SOFTWARE\WOW6432Node\WinFsp",
+            w!("SOFTWARE\\WOW6432Node\\WinFsp"),
+        ),
+        (r"SOFTWARE\WinFsp", w!("SOFTWARE\\WinFsp")),
+    ] {
         let mut buf = [0u16; 1024];
         let mut size = (buf.len() * 2) as u32;
         // SAFETY: buf is valid for `size` bytes; RegGetValueW writes at most that.
@@ -376,12 +382,21 @@ fn winfsp_dll() -> Option<PathBuf> {
                 Some(&mut size),
             )
         };
-        if rc == ERROR_SUCCESS {
-            let chars = (size as usize / 2).min(buf.len());
-            let dir = String::from_utf16_lossy(&buf[..chars]);
-            let dir = dir.trim_end_matches('\0');
-            if !dir.is_empty() {
-                return Some(PathBuf::from(dir).join("bin").join(WINFSP_DLL));
+        match rc {
+            ERROR_SUCCESS => {
+                let chars = (size as usize / 2).min(buf.len());
+                let dir = String::from_utf16_lossy(&buf[..chars]);
+                let dir = dir.trim_end_matches('\0');
+                if !dir.is_empty() {
+                    return Some(PathBuf::from(dir).join("bin").join(WINFSP_DLL));
+                }
+                warn!(r"HKLM\{name}\InstallDir is empty");
+            }
+            // Only one of the two keys exists on a given install.
+            ERROR_FILE_NOT_FOUND => debug!(r"HKLM\{name}\InstallDir not found"),
+            _ => {
+                let err = windows::core::Error::from(rc.to_hresult());
+                warn!(r"cannot read HKLM\{name}\InstallDir: {err}");
             }
         }
     }
