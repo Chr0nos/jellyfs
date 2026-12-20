@@ -27,6 +27,8 @@ use super::{Core, FILE_BLKSIZE, read_range};
 use crate::meta_cache::{Child, Node};
 use crate::tree::{EntryKind, ROOT_INO};
 
+/// The FUSE frontend: [`fuser::Filesystem`] callbacks adapting [`Core`] to
+/// the kernel's FUSE interface.
 pub struct JellyFsLinux {
     core: Arc<Core>,
     rt: Handle,
@@ -34,7 +36,8 @@ pub struct JellyFsLinux {
 }
 
 impl JellyFsLinux {
-    /// `destroyed` is notified when the kernel ends the session (unmount).
+    /// Build the frontend from `core`; async work runs on the tokio `rt`
+    /// handle, and `destroyed` is notified when the kernel ends the session.
     pub fn new(core: Core, rt: Handle, destroyed: Arc<Notify>) -> Self {
         Self {
             core: Arc::new(core),
@@ -44,6 +47,8 @@ impl JellyFsLinux {
     }
 }
 
+/// The attributes reported for `ino`: read-only bits, all timestamps taken
+/// from the node's modification time.
 fn attr(core: &Core, ino: u64, node: &Node) -> FileAttr {
     let t = core.mtime(node);
     let (kind, perm, nlink, size, blksize) = match &node.kind {
@@ -69,10 +74,12 @@ fn attr(core: &Core, ino: u64, node: &Node) -> FileAttr {
     }
 }
 
+/// How long the kernel may cache the entries and attributes it is given.
 fn ttl(core: &Core) -> Duration {
     core.meta.ttl()
 }
 
+/// Reply to a lookup with `res`'s entry, or its `errno`.
 fn reply_lookup(core: &Core, res: Result<(u64, Node), i32>, reply: ReplyEntry) {
     match res {
         Ok((ino, node)) => reply.entry(&ttl(core), &attr(core, ino, &node), Generation(0)),
@@ -80,6 +87,8 @@ fn reply_lookup(core: &Core, res: Result<(u64, Node), i32>, reply: ReplyEntry) {
     }
 }
 
+/// Reply with `ino`'s listing (`.` and `..` first, then `children`), paged
+/// from `offset`; stops early when the kernel's buffer is full.
 fn reply_readdir(
     core: &Core,
     ino: u64,
@@ -109,6 +118,8 @@ fn reply_readdir(
 }
 
 impl Filesystem for JellyFsLinux {
+    /// Cap the kernel read-ahead at the configured block size; if that is
+    /// rejected, keep whatever the kernel proposed.
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         if let Err(max) = config.set_max_readahead(self.core.cfg().block_size) {
             let _ = config.set_max_readahead(max);
@@ -116,10 +127,15 @@ impl Filesystem for JellyFsLinux {
         Ok(())
     }
 
+    /// Signal that the kernel ended the session (unmount), waking the
+    /// daemon's shutdown wait.
     fn destroy(&self) {
         self.destroyed.notify_one();
     }
 
+    /// `parent`'s child called `name`: answered from the metadata cache
+    /// when present, otherwise a spawned task replies when the listing
+    /// load finishes (or times out). Non-UTF-8 names get `ENOENT`.
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         trace!(parent = parent.0, ?name, "lookup");
         let Some(name) = name.to_str().map(str::to_owned) else {
@@ -137,6 +153,8 @@ impl Filesystem for JellyFsLinux {
         });
     }
 
+    /// Attributes from the metadata cache only — never the network;
+    /// `ENOENT` when the inode is unknown.
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         trace!(ino = ino.0, "getattr");
         match self.core.meta.node(ino.0) {
@@ -145,6 +163,9 @@ impl Filesystem for JellyFsLinux {
         }
     }
 
+    /// Directory listing of `ino` from `offset` onward: cached children
+    /// answer at once, otherwise a spawned task replies once the listing
+    /// is loaded.
     fn readdir(
         &self,
         _req: &Request,
@@ -170,6 +191,9 @@ impl Filesystem for JellyFsLinux {
         });
     }
 
+    /// Read-only opens only: write modes and `O_TRUNC` get `EROFS`,
+    /// unknown inodes `ENOENT`, directories `EISDIR`. Successful opens
+    /// keep the kernel's attribute cache warm (`FOPEN_KEEP_CACHE`).
     fn open(
         &self,
         _req: &Request,
@@ -193,6 +217,10 @@ impl Filesystem for JellyFsLinux {
         }
     }
 
+    /// `size` bytes at `offset` of `ino`: reads straight from the block
+    /// cache when everything is cached, schedules read-ahead for the rest
+    /// and otherwise fetches in a spawned task within the deadline. Past
+    /// the end of the file, replies with empty data.
     fn read(
         &self,
         _req: &Request,
@@ -227,6 +255,8 @@ impl Filesystem for JellyFsLinux {
         });
     }
 
+    /// Last close of a handle: drops its state and cancels its read-ahead
+    /// downloads.
     fn release(
         &self,
         _req: &Request,
@@ -242,6 +272,8 @@ impl Filesystem for JellyFsLinux {
         reply.ok();
     }
 
+    /// Called on every close(2): nothing to write back on a read-only
+    /// filesystem, so it always succeeds.
     fn flush(
         &self,
         _req: &Request,
@@ -250,10 +282,11 @@ impl Filesystem for JellyFsLinux {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        // Nothing to write back on a read-only filesystem.
         reply.ok();
     }
 
+    /// Refused with `ENOSYS` so the kernel serves statx(2) permanently
+    /// from getattr instead.
     fn statx(
         &self,
         _req: &Request,
@@ -269,6 +302,7 @@ impl Filesystem for JellyFsLinux {
 
     // --- extended attributes: there are none ---
 
+    /// `NO_XATTR`: this filesystem has no extended attributes.
     fn getxattr(
         &self,
         _req: &Request,
@@ -280,8 +314,9 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::NO_XATTR);
     }
 
+    /// An empty attribute list: reports its size (0) when `size` is 0,
+    /// otherwise replies with no data.
     fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {
-        // Empty list: report its size (0) when asked for it, else no data.
         if size == 0 {
             reply.size(0);
         } else {
@@ -289,9 +324,10 @@ impl Filesystem for JellyFsLinux {
         }
     }
 
+    /// `ENOENT` for unknown inodes, `EROFS` for write checks (`W_OK`),
+    /// OK otherwise — the permission bits themselves are enforced by the
+    /// kernel (`default_permissions`).
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        // Permission bits are enforced by the kernel (default_permissions);
-        // only the read-only part is ours to answer.
         if self.core.meta.node(ino.0).is_none() {
             reply.error(Errno::ENOENT);
         } else if mask.contains(AccessFlags::W_OK) {
@@ -301,6 +337,10 @@ impl Filesystem for JellyFsLinux {
         }
     }
 
+    /// `SEEK_DATA` answers with `offset` and `SEEK_HOLE` with the file
+    /// size: files have no holes. `ENXIO` past the end, `EINVAL` for a
+    /// negative offset or an unknown whence, `EISDIR`/`ENOENT` for
+    /// directories and unknown inodes.
     fn lseek(
         &self,
         _req: &Request,
@@ -328,6 +368,7 @@ impl Filesystem for JellyFsLinux {
         }
     }
 
+    /// No-op: nothing to synchronize on a read-only filesystem.
     fn fsync(
         &self,
         _req: &Request,
@@ -339,6 +380,7 @@ impl Filesystem for JellyFsLinux {
         reply.ok();
     }
 
+    /// No-op: nothing to synchronize on a read-only filesystem.
     fn fsyncdir(
         &self,
         _req: &Request,
@@ -350,10 +392,14 @@ impl Filesystem for JellyFsLinux {
         reply.ok();
     }
 
+    /// No-op: nothing to synchronize on a read-only filesystem.
     fn syncfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyEmpty) {
         reply.ok();
     }
 
+    /// Fake volume statistics: total and free space are zero, the cached
+    /// node count is reported as the free-file count, and the usual 4 KiB
+    /// block/fragment sizes are advertised.
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         let files = self.core.meta.node_count() as u64;
         reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096);
@@ -361,6 +407,7 @@ impl Filesystem for JellyFsLinux {
 
     // --- every write operation: read-only filesystem ---
 
+    /// Refused: the filesystem is read-only.
     fn setattr(
         &self,
         _req: &Request,
@@ -383,6 +430,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn mknod(
         &self,
         _req: &Request,
@@ -397,6 +445,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn mkdir(
         &self,
         _req: &Request,
@@ -410,14 +459,17 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn unlink(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn rmdir(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn symlink(
         &self,
         _req: &Request,
@@ -430,6 +482,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn rename(
         &self,
         _req: &Request,
@@ -444,6 +497,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn link(
         &self,
         _req: &Request,
@@ -455,6 +509,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn write(
         &self,
         _req: &Request,
@@ -470,6 +525,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn create(
         &self,
         _req: &Request,
@@ -485,6 +541,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn setxattr(
         &self,
         _req: &Request,
@@ -498,10 +555,12 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn fallocate(
         &self,
         _req: &Request,
@@ -515,6 +574,7 @@ impl Filesystem for JellyFsLinux {
         reply.error(Errno::EROFS);
     }
 
+    /// Refused: the filesystem is read-only.
     fn copy_file_range(
         &self,
         _req: &Request,
