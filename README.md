@@ -177,8 +177,10 @@ The dump and the indexes live in jellyfs's state directory, under `imdb/`:
 is then a binary search in memory, so the flag costs no network traffic and no time. French is
 about 161 MiB for 5.5 million titles; the 504 MiB dump stays beside it, needed only to rebuild.
 `titles list` shows what is there and how big.
-It distinguishes languages, not regions: `fr` and `fr-FR` are the same index. IMDb's datasets
-are for personal, non-commercial use. The flag is incompatible with `--original-names`.
+It distinguishes languages, not regions: `fr` and `fr-FR` are the same index. `titles build`
+refuses a language the dump holds no title for — an empty index would translate nothing and
+hide a mistyped code. IMDb's datasets are for personal, non-commercial use. The flag is
+incompatible with `--original-names`.
 
 Everything else is left alone. The layout does not change, the libraries keep their Jellyfin
 names, and the **ordering is untouched**: it still follows Jellyfin's `SortName`, not the
@@ -188,7 +190,8 @@ library is still a working mount.
 
 A mount that finds no index for that language builds one itself when the dump is already
 downloaded — a one-time scan of a file on disk, about 17 seconds for French, no network — and
-otherwise warns once and keeps Jellyfin's names. Either way the mount works.
+when the dump is missing, or holds no title for that language, it warns once and keeps
+Jellyfin's names. Either way the mount works.
 
 Music libraries follow Jellyfin's own tree, which mirrors the disk: artist folders, then their
 albums; albums stored directly in the library stay at its root. Tracks are read from
@@ -479,7 +482,7 @@ Jellyfin server, so it takes no `--server`, no username and no password:
 | Subcommand | What it does |
 | --- | --- |
 | `titles download` | Fetch `title.akas.tsv.gz` (~504 MiB) into the state directory's `imdb/` folder — `~/.local/state/jellyfs/imdb/` on Linux, `%LOCALAPPDATA%\jellyfs\data\imdb\` on Windows. Skipped when it is already there |
-| `titles build --lang <LANG>` | Scan the dump and write one index per language; `--lang` is repeatable. Prints each index's path |
+| `titles build --lang <LANG>` | Scan the dump and write one index per language; `--lang` is repeatable. Prints each index's path. A language the dump holds no title for is an error, and nothing is written |
 | `titles list` | Show the dump and every built index — language, file, size, title count |
 | `titles clean` | Remove the built indexes, keeping the dump so a rebuild stays offline. `--dump` also removes the download |
 

@@ -128,6 +128,10 @@ pub async fn download(dir: &Path) -> Result<PathBuf> {
 /// Returns the paths written. The scan is the expensive part (tens of
 /// seconds over ~47 million rows); every language asked for is collected in
 /// the same pass, so asking for two costs one scan, not two.
+///
+/// A language the dump holds no title for is an error, not an empty index:
+/// the code is most likely a mistake, and a file that would translate
+/// nothing hides it. Nothing is written when any language comes up empty.
 pub fn build(dir: &Path, langs: &[String]) -> Result<Vec<PathBuf>> {
     if langs.is_empty() {
         bail!("no language given");
@@ -146,15 +150,80 @@ pub fn build(dir: &Path, langs: &[String]) -> Result<Vec<PathBuf>> {
         }
     }
 
-    let file = File::open(&dump).with_context(|| format!("cannot open {}", dump.display()))?;
+    let collected = collect(&dump, langs)?;
+    let empty: Vec<&str> = collected
+        .iter()
+        .filter(|c| c.recs.is_empty())
+        .map(|c| c.asked.as_str())
+        .collect();
+    if !empty.is_empty() {
+        bail!(
+            "the IMDb dump holds no titles for {}; check the language code, \
+             e.g. fr, eng or pt-BR; no index was written",
+            empty.join(", ")
+        );
+    }
+
+    let mut written = Vec::with_capacity(collected.len());
+    for c in &collected {
+        let path = index_path(dir, &c.lang);
+        write_index(&path, &c.lang, &c.recs, &c.blob)?;
+        info!(
+            lang = c.lang.as_str(),
+            entries = c.recs.len(),
+            bytes = c.blob.len(),
+            path = %path.display(),
+            "title index built"
+        );
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// One language's titles, collected from the dump and ready to write.
+struct Collected {
+    /// The tag asked for, as it was spelled (`fr-FR`), for reporting.
+    asked: String,
+    /// The language the index is keyed by. The dump's `language` column
+    /// holds bare codes, so `fr-FR` and `fr` collect the same rows into
+    /// one index.
+    lang: String,
+    /// The titles in id order, and the blob their bytes sit in.
+    recs: Vec<Rec>,
+    blob: Vec<u8>,
+}
+
+/// Scan the dump once, collecting the titles of every language in `langs`
+/// in the same pass. Tags naming one language (`fr`, `fr-FR`) are
+/// collected once, under the first spelling asked for.
+fn collect(dump: &Path, langs: &[String]) -> Result<Vec<Collected>> {
+    let bytes = std::fs::metadata(dump).map(|m| m.len()).unwrap_or(0);
+    info!(
+        path = %dump.display(),
+        bytes,
+        langs = %langs.join(", "),
+        "building title indexes"
+    );
+    let mut unique: Vec<&String> = Vec::with_capacity(langs.len());
+    for lang in langs {
+        let base = index_lang(lang);
+        if !unique.iter().any(|l| index_lang(l) == base) {
+            unique.push(lang);
+        }
+    }
+
+    let file = File::open(dump).with_context(|| format!("cannot open {}", dump.display()))?;
     let decoder = GzDecoder::new(BufReader::with_capacity(1 << 20, file));
     let mut reader = BufReader::new(decoder);
     let mut line = String::with_capacity(256);
 
     // Per language: the alias kept so far, and the blob holding its bytes.
-    let mut blobs: Vec<Vec<u8>> = langs.iter().map(|_| Vec::new()).collect();
+    let mut blobs: Vec<Vec<u8>> = unique.iter().map(|_| Vec::new()).collect();
     let mut best: Vec<HashMap<u32, (u32, u32, u32)>> =
-        (0..langs.len()).map(|_| HashMap::new()).collect();
+        (0..unique.len()).map(|_| HashMap::new()).collect();
+    // The dump's `language` column holds bare codes, so the region asked
+    // for is not distinguished: `fr-FR` matches the `fr` rows.
+    let bases: Vec<&str> = unique.iter().map(|l| index_lang(l)).collect();
     let mut rows = 0u64;
     let mut unmatched = 0u64;
     let started = Instant::now();
@@ -183,7 +252,7 @@ pub fn build(dir: &Path, langs: &[String]) -> Result<Vec<PathBuf>> {
             continue;
         };
         let language = language.trim_end_matches(['\r', '\n']);
-        let Some(which) = langs.iter().position(|l| l == language) else {
+        let Some(which) = bases.iter().position(|&b| b == language) else {
             unmatched += 1;
             continue;
         };
@@ -203,7 +272,12 @@ pub fn build(dir: &Path, langs: &[String]) -> Result<Vec<PathBuf>> {
         blob.extend_from_slice(title.as_bytes());
         best[which].insert(id, (ordering, off, blob.len() as u32 - off));
         if rows.is_multiple_of(PROGRESS_EVERY) {
-            info!(rows, langs = langs.len(), "scanning the IMDb dump");
+            info!(
+                rows,
+                langs = unique.len(),
+                secs = started.elapsed().as_secs_f64(),
+                "scanning the IMDb dump"
+            );
         }
     }
     if rows < 2 {
@@ -216,8 +290,8 @@ pub fn build(dir: &Path, langs: &[String]) -> Result<Vec<PathBuf>> {
         "IMDb dump scanned"
     );
 
-    let mut written = Vec::with_capacity(langs.len());
-    for (which, lang) in langs.iter().enumerate() {
+    let mut out = Vec::with_capacity(unique.len());
+    for (which, lang) in unique.iter().enumerate() {
         let mut entries: Vec<(u32, u32, u32)> = best[which]
             .iter()
             .map(|(&id, &(_, off, len))| (id, off, len))
@@ -235,26 +309,29 @@ pub fn build(dir: &Path, langs: &[String]) -> Result<Vec<PathBuf>> {
                 len,
             });
         }
-        let path = index_path(dir, lang);
-        write_index(&path, lang, &recs, &blob)?;
         info!(
-            lang,
+            lang = index_lang(lang),
             entries = recs.len(),
             bytes = blob.len(),
-            path = %path.display(),
-            "title index built"
+            "titles collected"
         );
-        written.push(path);
+        out.push(Collected {
+            asked: (*lang).clone(),
+            lang: index_lang(lang).to_string(),
+            recs,
+            blob,
+        });
     }
-    Ok(written)
+    Ok(out)
 }
 
 /// The index for `lang`, built from the dump when the dump is at hand and the
 /// index is not.
 ///
-/// `None` means "no titles in this language": the mount carries on with
-/// Jellyfin's names rather than refusing to start. A failure to build is an
-/// error, since the dump being there is what the user asked for.
+/// `None` means "no titles in this language" — no index and no dump, or a
+/// dump that holds none for it: the mount carries on with Jellyfin's names
+/// rather than refusing to start. A failure to build is an error, since the
+/// dump being there is what the user asked for.
 pub fn load(dir: &Path, lang: &str) -> Result<Option<Index>> {
     let path = index_path(dir, lang);
     if let Ok(index) = Index::load(&path) {
@@ -269,8 +346,23 @@ pub fn load(dir: &Path, lang: &str) -> Result<Option<Index>> {
     // No index, or one that will not load. With the dump at hand, build one:
     // a one-time scan of a file already on disk, offline, so no later run
     // waits for it.
-    if dump_path(dir).exists() {
-        build(dir, &[lang.to_string()])?;
+    let dump = dump_path(dir);
+    if dump.exists() {
+        // One language asked for, one collected back.
+        let collected = collect(&dump, &[lang.to_string()])?;
+        let c = &collected[0];
+        if c.recs.is_empty() {
+            // The dump holds no title for this language: an empty index
+            // would translate nothing and hide a mistyped code, so carry on
+            // with Jellyfin's names rather than write a file that does not
+            // help.
+            warn!(
+                "--media-title-lang: the IMDb dump holds no titles for {lang}, \
+                 so items keep Jellyfin's names; check the language code"
+            );
+            return Ok(None);
+        }
+        write_index(&path, &c.lang, &c.recs, &c.blob)?;
         let index = Index::load(&path)?;
         info!(
             lang = index.lang(),
@@ -637,6 +729,49 @@ mod tests {
             format!("{err:#}").contains("jellyfs titles download"),
             "{err:#}"
         );
+    }
+
+    /// A language the dump holds no title for is an error, not an empty
+    /// index: the code is most likely a mistake, and a file that would
+    /// translate nothing hides it. Nothing is written when one language
+    /// comes up empty, even when another is fine.
+    #[test]
+    fn build_refuses_a_language_the_dump_holds_no_titles_for() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dump(dir.path(), &sample_dump());
+
+        // `und` is in no row of the sample dump.
+        let err = build(dir.path(), &["und".to_string()]).unwrap_err();
+        assert!(format!("{err:#}").contains("for und"), "{err:#}");
+        assert!(!index_path(dir.path(), "und").exists());
+
+        // One empty language among good ones writes nothing either.
+        let err = build(dir.path(), &["fr".to_string(), "es".to_string()]).unwrap_err();
+        assert!(format!("{err:#}").contains("for es"), "{err:#}");
+        assert!(!index_path(dir.path(), "fr").exists());
+    }
+
+    /// The dump's `language` column holds bare codes: `fr-FR` finds the `fr`
+    /// rows, and `fr` and `fr-FR` asked together are one index, not two.
+    #[test]
+    fn a_region_qualified_language_builds_the_same_index() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dump(dir.path(), &sample_dump());
+        let written = build(dir.path(), &["fr-FR".to_string(), "fr".to_string()]).unwrap();
+        assert_eq!(written, vec![index_path(dir.path(), "fr")]);
+        let index = Index::load(&written[0]).unwrap();
+        assert_eq!(index.lang(), "fr");
+        assert_eq!(index.title("tt0111161"), Some("Les Évadés"));
+    }
+
+    /// A dump that holds no title for the language is not an error at mount
+    /// time: no empty index is written, and the mount carries on.
+    #[test]
+    fn load_carries_on_when_the_dump_holds_no_titles_for_the_language() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dump(dir.path(), &sample_dump());
+        assert!(load(dir.path(), "und").unwrap().is_none());
+        assert!(!index_path(dir.path(), "und").exists());
     }
 
     #[test]
