@@ -9,7 +9,7 @@
 
 pkgname=jellyfs-git
 _pkgname=jellyfs
-pkgver=0.2.1.r34.g585c588
+pkgver=0.3.0.r39.g1f55ec2
 pkgrel=1
 pkgdesc="Mount a Jellyfin library as a read-only FUSE filesystem"
 url="https://github.com/Chr0nos/jellyfs"

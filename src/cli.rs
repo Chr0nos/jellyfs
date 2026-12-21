@@ -27,16 +27,58 @@ pub enum Command {
     Check(CheckArgs),
     /// Print the virtual tree without mounting.
     Tree(TreeArgs),
+    /// Prepare the local IMDb title index that `--media-title-lang` reads.
+    Titles(TitlesArgs),
 }
 
 impl Command {
-    pub fn common(&self) -> &CommonArgs {
+    /// The arguments shared by every command. `titles` talks to no server,
+    /// so it has none.
+    pub fn common(&self) -> Option<&CommonArgs> {
         match self {
-            Command::Mount(a) => &a.common,
-            Command::Check(a) => &a.common,
-            Command::Tree(a) => &a.common,
+            Command::Mount(a) => Some(&a.common),
+            Command::Check(a) => Some(&a.common),
+            Command::Tree(a) => Some(&a.common),
+            Command::Titles(_) => None,
         }
     }
+
+    /// The naming arguments, for the two commands that name things.
+    pub fn naming(&self) -> Option<&NamingArgs> {
+        match self {
+            Command::Mount(a) => Some(&a.naming),
+            Command::Tree(a) => Some(&a.naming),
+            Command::Check(_) | Command::Titles(_) => None,
+        }
+    }
+}
+
+/// `jellyfs titles`: fetch IMDb's title-aliases dump and build the index
+/// `--media-title-lang` reads. Nothing here touches a Jellyfin server.
+#[derive(Debug, Clone, Args)]
+pub struct TitlesArgs {
+    #[command(subcommand)]
+    pub action: TitlesAction,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TitlesAction {
+    /// Download the dump (~504 MiB) into the state directory. One time.
+    Download,
+    /// Scan the dump and write one index per language given.
+    Build {
+        /// Language to index; repeatable (`fr`, `en`, `de`).
+        #[arg(long, required = true, value_parser = parse_lang)]
+        lang: Vec<String>,
+    },
+    /// Show the dump and the built indexes, with their sizes.
+    List,
+    /// Remove the built indexes; `--dump` also removes the download.
+    Clean {
+        /// Also remove the downloaded dump (~504 MiB).
+        #[arg(long)]
+        dump: bool,
+    },
 }
 
 /// Arguments shared by every command.
@@ -163,6 +205,12 @@ pub struct NamingArgs {
     /// from Jellyfin's metadata (libraries keep their Jellyfin names).
     #[arg(long)]
     pub original_names: bool,
+
+    /// Name movies, series and episodes with their title in this language
+    /// (e.g. `fr`, `fr-FR`), looked up in the local IMDb index. Incompatible
+    /// with --original-names. Build the index first with `jellyfs titles`.
+    #[arg(long, value_parser = parse_lang, conflicts_with = "original_names")]
+    pub media_title_lang: Option<String>,
 }
 
 impl NamingArgs {
@@ -173,6 +221,41 @@ impl NamingArgs {
             Naming::Jellyfin
         }
     }
+
+    /// The language `--media-title-lang` asks for, if any.
+    pub fn title_lang(&self) -> Option<&str> {
+        self.media_title_lang.as_deref()
+    }
+}
+
+/// A language code: `fr`, `fr-FR`, `en-US`, `pt-BR`, `zh-CN`. Canonicalised to
+/// a lower-case language and an upper-case region.
+pub fn parse_lang(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    let mut parts = t.split('-');
+    let lang = parts.next().unwrap_or_default();
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(format!(
+            "`{s}` is not a language code (expected 2 or 3 letters, e.g. fr, eng)"
+        ));
+    }
+    let lang = lang.to_ascii_lowercase();
+    let Some(region) = parts.next() else {
+        return Ok(lang);
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "`{s}` has too many parts (expected <lang> or <lang>-<REGION>)"
+        ));
+    }
+    let ok = (region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit()));
+    if !ok {
+        return Err(format!(
+            "`{region}` is not a region code (expected 2 letters or 3 digits, e.g. FR, 001)"
+        ));
+    }
+    Ok(format!("{lang}-{}", region.to_ascii_uppercase()))
 }
 
 const KIB: u64 = 1024;
@@ -451,6 +534,94 @@ mod tests {
         assert!(!is_drive_letter("JJ"));
         assert!(!is_drive_letter("1:"));
         assert!(!is_drive_letter("C:\\media"));
+    }
+
+    #[test]
+    fn language_codes() {
+        assert_eq!(parse_lang("fr").unwrap(), "fr");
+        assert_eq!(parse_lang(" FR ").unwrap(), "fr");
+        assert_eq!(parse_lang("eng").unwrap(), "eng");
+        assert_eq!(parse_lang("fr-FR").unwrap(), "fr-FR");
+        assert_eq!(parse_lang("en-us").unwrap(), "en-US");
+        assert_eq!(parse_lang("zh-CN").unwrap(), "zh-CN");
+        assert_eq!(parse_lang("pt-BR").unwrap(), "pt-BR");
+        assert!(parse_lang("").is_err());
+        assert!(parse_lang("f").is_err());
+        assert!(parse_lang("france").is_err());
+        assert!(parse_lang("12").is_err());
+        assert!(parse_lang("fr-X").is_err());
+        assert!(parse_lang("fr-FR-XX").is_err());
+    }
+
+    fn tree_args(extra: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec!["jellyfs", "tree", "--server", "h", "--username", "a"];
+        args.extend(extra);
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn media_title_lang_needs_no_credential() {
+        // The titles come from a local index, so there is no key file to ask
+        // for: the flag stands on its own.
+        let cli = tree_args(&["--media-title-lang", "fr"]).unwrap();
+        let Command::Tree(t) = cli.command else {
+            panic!("not tree")
+        };
+        assert_eq!(t.naming.title_lang(), Some("fr"));
+        assert_eq!(t.naming.naming(), Naming::Jellyfin);
+    }
+
+    #[test]
+    fn media_title_lang_conflicts_with_original_names() {
+        let err = tree_args(&["--media-title-lang", "fr", "--original-names"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn titles_needs_no_server_and_build_needs_a_language() {
+        // `titles` talks to no Jellyfin server, so it takes no --server.
+        assert!(Cli::try_parse_from(["jellyfs", "titles", "download"]).is_ok());
+        let err = Cli::try_parse_from(["jellyfs", "titles", "build"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{err}"
+        );
+        let cli =
+            Cli::try_parse_from(["jellyfs", "titles", "build", "--lang", "fr", "--lang", "en"])
+                .unwrap();
+        let Command::Titles(t) = cli.command else {
+            panic!("not titles")
+        };
+        assert!(matches!(
+            t.action,
+            TitlesAction::Build { ref lang } if lang == &["fr".to_string(), "en".to_string()]
+        ));
+
+        // `list` takes nothing; `clean` takes an optional `--dump`.
+        let action = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Command::Titles(t) => t.action,
+                _ => panic!("not titles"),
+            }
+        };
+        assert!(matches!(
+            action(&["jellyfs", "titles", "list"]),
+            TitlesAction::List
+        ));
+        assert!(matches!(
+            action(&["jellyfs", "titles", "clean"]),
+            TitlesAction::Clean { dump: false }
+        ));
+        assert!(matches!(
+            action(&["jellyfs", "titles", "clean", "--dump"]),
+            TitlesAction::Clean { dump: true }
+        ));
     }
 
     #[test]

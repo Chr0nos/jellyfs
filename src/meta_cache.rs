@@ -13,6 +13,7 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::jellyfin::{ApiError, JellyfinClient};
+use crate::titles::TitleSource;
 use crate::tree::{
     DirKind, Entry, EntryKind, InodeTable, ListingOptions, NameRules, ROOT_INO, load_children,
 };
@@ -78,6 +79,8 @@ pub type Cached<T> = Option<Result<T, MetaError>>;
 pub struct MetaCache {
     client: Arc<JellyfinClient>,
     listing: ListingOptions,
+    /// Where `--media-title-lang` gets its titles; `None` keeps Jellyfin's.
+    title_source: Option<Arc<dyn TitleSource>>,
     ttl: Duration,
     state: RwLock<State>,
     /// One async mutex per folder being loaded (request deduplication).
@@ -85,7 +88,12 @@ pub struct MetaCache {
 }
 
 impl MetaCache {
-    pub fn new(client: Arc<JellyfinClient>, listing: ListingOptions, ttl: Duration) -> Self {
+    pub fn new(
+        client: Arc<JellyfinClient>,
+        listing: ListingOptions,
+        title_source: Option<Arc<dyn TitleSource>>,
+        ttl: Duration,
+    ) -> Self {
         let mut state = State::default();
         state.nodes.insert(
             ROOT_INO,
@@ -99,10 +107,16 @@ impl MetaCache {
         Self {
             client,
             listing,
+            title_source,
             ttl,
             state: RwLock::new(state),
             loading: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The title source as a trait object, for [`load_children`].
+    fn titles(&self) -> Option<&dyn TitleSource> {
+        self.title_source.as_deref()
     }
 
     pub fn client(&self) -> &Arc<JellyfinClient> {
@@ -195,7 +209,7 @@ impl MetaCache {
             }
         };
         let started = Instant::now();
-        match load_children(&self.client, &dir, &self.listing).await {
+        match load_children(&self.client, &dir, &self.listing, self.titles()).await {
             Ok(entries) => {
                 debug!(
                     ino,
