@@ -143,6 +143,8 @@ pub struct JellyfinClient {
     read_timeout: Duration,
     retries: u32,
     page_size: u32,
+    /// Ask for `ProviderIds` on every listing (for `--media-title-lang`).
+    include_provider_ids: bool,
     /// Serializes logins: Jellyfin revokes the previous token of a device on
     /// each login, so concurrent re-logins would invalidate each other.
     login_lock: tokio::sync::Mutex<()>,
@@ -187,6 +189,7 @@ impl JellyfinClient {
             read_timeout: cfg.read_timeout,
             retries: cfg.retries,
             page_size: PAGE_SIZE,
+            include_provider_ids: false,
             login_lock: tokio::sync::Mutex::new(()),
             session: RwLock::new(None),
         })
@@ -196,6 +199,28 @@ impl JellyfinClient {
     pub fn with_page_size(mut self, page_size: u32) -> Self {
         self.page_size = page_size.max(1);
         self
+    }
+
+    /// Also request `ProviderIds` on every listing. Only `--media-title-lang`
+    /// needs them; without it the `fields=` list stays as small as possible.
+    pub fn with_provider_ids(mut self, yes: bool) -> Self {
+        self.include_provider_ids = yes;
+        self
+    }
+
+    /// The `fields=` value for a listing, `ProviderIds` appended only when
+    /// [`Self::with_provider_ids`] asked for it.
+    fn fields(&self, with_sources: bool) -> String {
+        let base = if with_sources {
+            ITEM_FIELDS
+        } else {
+            ITEM_FIELDS_LIGHT
+        };
+        if self.include_provider_ids {
+            format!("{base},ProviderIds")
+        } else {
+            base.to_string()
+        }
     }
 
     pub fn base_url(&self) -> &str {
@@ -471,13 +496,9 @@ impl JellyfinClient {
         with_sources: bool,
     ) -> Result<Vec<BaseItem>, ApiError> {
         let user_id = self.require_user_id().await?;
-        let fields = if with_sources {
-            ITEM_FIELDS
-        } else {
-            ITEM_FIELDS_LIGHT
-        };
+        let fields = self.fields(with_sources);
         let first = self
-            .items_page(&user_id, parent_id, include_item_types, fields, 0)
+            .items_page(&user_id, parent_id, include_item_types, &fields, 0)
             .await?;
         let total = first.total_record_count;
         let mut out = first.items;
@@ -485,7 +506,7 @@ impl JellyfinClient {
             let starts = (out.len() as u64..total).step_by(self.page_size as usize);
             let pages: Vec<QueryResult<BaseItem>> = futures::stream::iter(starts)
                 .map(|start| {
-                    self.items_page(&user_id, parent_id, include_item_types, fields, start)
+                    self.items_page(&user_id, parent_id, include_item_types, &fields, start)
                 })
                 .buffered(PAGE_CONCURRENCY)
                 .try_collect()
@@ -505,7 +526,7 @@ impl JellyfinClient {
         let q = [
             ("userId", user_id),
             ("ids", item_id.to_string()),
-            ("fields", ITEM_FIELDS.to_string()),
+            ("fields", self.fields(true)),
             ("enableImages", "false".to_string()),
             ("enableUserData", "false".to_string()),
         ];
@@ -803,6 +824,19 @@ mod tests {
             client().url("/UserViews"),
             "https://jf.example/base/UserViews"
         );
+    }
+
+    #[test]
+    fn fields_include_provider_ids_only_when_asked() {
+        let c = client();
+        assert_eq!(c.fields(true), ITEM_FIELDS);
+        assert_eq!(c.fields(false), ITEM_FIELDS_LIGHT);
+        let c = c.with_provider_ids(true);
+        assert_eq!(
+            c.fields(true),
+            "MediaSources,Path,DateCreated,SortName,ProviderIds"
+        );
+        assert_eq!(c.fields(false), "Path,DateCreated,SortName,ProviderIds");
     }
 
     #[test]

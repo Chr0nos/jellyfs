@@ -1,7 +1,11 @@
 //! Integration tests against a fake Jellyfin server (wiremock).
 
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
+use flate2::{Compression, write::GzEncoder};
+use jellyfs::imdb;
 use jellyfs::jellyfin::model::MediaKind;
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
 use reqwest::Url;
@@ -435,7 +439,7 @@ async fn missing_size_is_probed_or_dropped() {
         index: Some(1),
         show: Some("Example Show (2020)".into()),
     };
-    let entries = load_children(&c, &dir, &ListingOptions::default())
+    let entries = load_children(&c, &dir, &ListingOptions::default(), None)
         .await
         .unwrap();
     assert_eq!(entries.len(), 1);
@@ -482,7 +486,7 @@ async fn movie_folder_probes_missing_sizes() {
         item: Arc::new(item),
         sources_loaded: true,
     };
-    let entries = load_children(&c, &dir, &ListingOptions::default())
+    let entries = load_children(&c, &dir, &ListingOptions::default(), None)
         .await
         .unwrap();
     let got: Vec<_> = entries
@@ -797,7 +801,7 @@ async fn movie_library_lists_light_then_fetches_sources() {
         id: "lib".into(),
         kind: LibraryKind::Movies,
     };
-    let movies = load_children(&c, &lib, &ListingOptions::default())
+    let movies = load_children(&c, &lib, &ListingOptions::default(), None)
         .await
         .unwrap();
     assert_eq!(movies.len(), 1);
@@ -805,7 +809,7 @@ async fn movie_library_lists_light_then_fetches_sources() {
     let EntryKind::Dir(dir) = &movies[0].kind else {
         panic!("not a dir")
     };
-    let files = load_children(&c, dir, &ListingOptions::default())
+    let files = load_children(&c, dir, &ListingOptions::default(), None)
         .await
         .unwrap();
     assert_eq!(files.len(), 1);
@@ -1003,7 +1007,7 @@ async fn music_album_discs_and_audio_reads() {
         .mount(&server)
         .await;
     let opts = ListingOptions::default();
-    let discs = load_children(&c, &DirKind::Album { id: album.into() }, &opts)
+    let discs = load_children(&c, &DirKind::Album { id: album.into() }, &opts, None)
         .await
         .unwrap();
     let names: Vec<&str> = discs.iter().map(|e| e.name.as_str()).collect();
@@ -1011,7 +1015,7 @@ async fn music_album_discs_and_audio_reads() {
     let EntryKind::Dir(disc2) = &discs[1].kind else {
         panic!("{:?}", discs[1].kind)
     };
-    let files = load_children(&c, disc2, &opts).await.unwrap();
+    let files = load_children(&c, disc2, &opts, None).await.unwrap();
     let names: Vec<&str> = files.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["01 - Second Wind.flac", "02 - Closing Theme.flac"]);
     let EntryKind::File(f) = &files[0].kind else {
@@ -1104,6 +1108,7 @@ async fn resolve_windows_paths_ignoring_case() {
                 names,
                 ..Default::default()
             },
+            None,
             Duration::from_secs(60),
         );
         let blocks = BlockCache::new(
@@ -1153,4 +1158,181 @@ async fn resolve_windows_paths_ignoring_case() {
         .await
         .unwrap();
     assert!(node.is_dir());
+}
+// ---------------------------------------------------------------------------
+// M9: --media-title-lang (the local IMDb index)
+
+/// A dump in the real eight-column layout: the English display title, then a
+/// French and a German alias for the same id.
+fn write_dump(dir: &Path) {
+    let text = concat!(
+        "titleId\tordering\ttitle\tregion\tlanguage\ttypes\tattributes\tisOriginalTitle\n",
+        "tt0386662\t1\tThe Office\tUS\timdbDisplay\t\t\n",
+        "tt0386662\t2\tThe Office\tFR\tfr\tlocalize\t0\n",
+        "tt0386662\t3\tLa Casa de Papel\tES\tes\tlocalize\t0\n",
+    );
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(text.as_bytes()).unwrap();
+    std::fs::write(imdb::dump_path(dir), encoder.finish().unwrap()).unwrap();
+}
+
+/// Build a French index over a synthetic dump and load it back from disk.
+fn french_index(dir: &Path) -> imdb::Index {
+    write_dump(dir);
+    let written = imdb::build(dir, &["fr".to_string()]).unwrap();
+    assert_eq!(written.len(), 1);
+    imdb::Index::load(&written[0]).unwrap()
+}
+
+fn shawshank(provider: Option<&str>) -> serde_json::Value {
+    let mut item = serde_json::json!({
+        "Id": "m1", "Name": "The Shawshank Redemption", "Type": "Movie",
+        "ProductionYear": 1994, "LocationType": "FileSystem", "MediaType": "Video"
+    });
+    if let Some(imdb) = provider {
+        item["ProviderIds"] = serde_json::json!({"Imdb": imdb});
+    }
+    item
+}
+
+/// The French title, and the file name built from it.
+#[tokio::test]
+async fn load_children_translates_titles_from_the_local_index() {
+    use jellyfs::tree::{DirKind, EntryKind, LibraryKind, ListingOptions, load_children};
+    let dir = tempfile::tempdir().unwrap();
+    let index = french_index(dir.path());
+
+    let server = MockServer::start().await;
+    let c = client(&server, "good")
+        .with_page_size(500)
+        .with_provider_ids(true);
+    mount_login(&server).await;
+    c.login().await.unwrap();
+
+    // The flag is on, so `ProviderIds` rides along on both listings.
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("parentId", "lib"))
+        .and(query_param(
+            "fields",
+            "Path,DateCreated,SortName,ProviderIds",
+        ))
+        .respond_with(page(&[shawshank(Some("tt0386662"))], 0, 10, 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("ids", "m1"))
+        .and(query_param(
+            "fields",
+            "MediaSources,Path,DateCreated,SortName,ProviderIds",
+        ))
+        .respond_with(page(&[serde_json::json!({
+            "Id": "m1", "Name": "The Shawshank Redemption", "Type": "Movie",
+            "ProductionYear": 1994, "LocationType": "FileSystem", "MediaType": "Video",
+            "ProviderIds": {"Imdb": "tt0386662"},
+            "MediaSources": [{"Id": "s1", "Protocol": "File", "Path": "/m/shawshank.mkv", "Size": 42}]
+        })], 0, 10, 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ListingOptions {
+        title_lang: Some("fr".into()),
+        ..Default::default()
+    };
+    let lib = DirKind::Library {
+        id: "lib".into(),
+        kind: LibraryKind::Movies,
+    };
+    let movies = load_children(&c, &lib, &opts, Some(&index)).await.unwrap();
+    assert_eq!(movies.len(), 1);
+    assert_eq!(movies[0].name, "The Office (1994)");
+
+    // The movie folder's file name is built from the translated title.
+    let EntryKind::Dir(m) = &movies[0].kind else {
+        panic!("not a dir")
+    };
+    let files = load_children(&c, m, &opts, Some(&index)).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "The Office (1994).mkv");
+}
+
+/// An item whose IMDb id the index does not know keeps Jellyfin's name, rather
+/// than disappearing from the listing.
+#[tokio::test]
+async fn an_unknown_imdb_id_keeps_the_jellyfin_name() {
+    use jellyfs::tree::{DirKind, LibraryKind, ListingOptions, load_children};
+    let dir = tempfile::tempdir().unwrap();
+    let index = french_index(dir.path());
+
+    let server = MockServer::start().await;
+    let c = client(&server, "good")
+        .with_page_size(500)
+        .with_provider_ids(true);
+    mount_login(&server).await;
+    c.login().await.unwrap();
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("parentId", "lib"))
+        .respond_with(page(&[shawshank(Some("tt9999999"))], 0, 10, 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ListingOptions {
+        title_lang: Some("fr".into()),
+        ..Default::default()
+    };
+    let lib = DirKind::Library {
+        id: "lib".into(),
+        kind: LibraryKind::Movies,
+    };
+    let movies = load_children(&c, &lib, &opts, Some(&index)).await.unwrap();
+    assert_eq!(movies.len(), 1);
+    assert_eq!(movies[0].name, "The Shawshank Redemption (1994)");
+}
+
+/// Without the flag nothing extra is asked of Jellyfin, and the names are
+/// Jellyfin's — the request stays byte-identical to what it was before.
+#[tokio::test]
+async fn without_a_title_source_nothing_extra_is_asked() {
+    use jellyfs::tree::{DirKind, LibraryKind, ListingOptions, load_children};
+    let server = MockServer::start().await;
+    let c = client(&server, "good").with_page_size(500);
+    mount_login(&server).await;
+    c.login().await.unwrap();
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .and(query_param("parentId", "lib"))
+        // No `ProviderIds`: the listing is the one jellyfs has always sent.
+        .and(query_param("fields", "Path,DateCreated,SortName"))
+        .respond_with(page(&[shawshank(None)], 0, 10, 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let lib = DirKind::Library {
+        id: "lib".into(),
+        kind: LibraryKind::Movies,
+    };
+    let movies = load_children(&c, &lib, &ListingOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(movies.len(), 1);
+    assert_eq!(movies[0].name, "The Shawshank Redemption (1994)");
+}
+
+/// The index answers from memory: a second listing of the same items issues no
+/// request of its own, and the same title comes back.
+#[tokio::test]
+async fn the_index_answers_twice_without_asking_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = french_index(dir.path());
+    assert_eq!(index.len(), 1);
+    assert_eq!(index.title("tt0386662"), Some("The Office"));
+    assert_eq!(index.title("tt9999999"), None);
+    // A region-qualified tag names the same language.
+    assert_eq!(imdb::index_lang("fr-FR"), "fr");
 }

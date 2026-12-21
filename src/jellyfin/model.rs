@@ -66,6 +66,20 @@ pub struct BaseItem {
     pub series_name: Option<String>,
     #[serde(default)]
     pub media_sources: Vec<MediaSource>,
+    /// External ids (`Imdb`, `Tmdb`, `Tvdb`…), only present when the listing
+    /// asked for `fields=ProviderIds`.
+    #[serde(default)]
+    pub provider_ids: Option<std::collections::HashMap<String, String>>,
+}
+
+impl BaseItem {
+    /// The item's IMDb id (`tt0111161`), when the listing carried provider
+    /// ids. Jellyfin's TMDB provider sets `Imdb` on movies, series and
+    /// episodes, which is what [`crate::imdb`] indexes by.
+    pub fn imdb_id(&self) -> Option<&str> {
+        let id = self.provider_ids.as_ref()?.get("Imdb")?.trim();
+        (!id.is_empty()).then_some(id)
+    }
 }
 
 /// Trimmed `MediaSourceInfo`.

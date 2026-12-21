@@ -122,6 +122,9 @@ whole mount, including a plain `ls` in another terminal. So:
   that probes the end of a file (an MKV index, for example) from triggering megabytes of useless
   downloads. `--max-fetches` caps concurrent downloads, and kernel reads have priority over
   read-ahead.
+- **IMDb titles.** With `--media-title-lang`, titles are looked up in a local index built from
+  IMDb's title-aliases dump (`jellyfs titles`, see [Naming rules](#naming-rules)). A listing is a
+  binary search in memory, so the flag adds no request per item, no rate limit and no timeout.
 
 ### Naming rules
 
@@ -155,6 +158,37 @@ series, then seasons), so:
   movies of a library share that folder (loose files), each is named after its file instead;
 - libraries keep their Jellyfin names, since a library can span several folders;
 - items without a path on disk (virtual seasons, sources without a path) keep the default name.
+
+With `--media-title-lang <LANG>` (on `mount` and `tree`), movies, series and episodes are named
+with their title in that language: `Le Trône de fer S01E01 - L'hiver vient.mkv` rather than
+`Game of Thrones S01E01 - Winter Is Coming.mkv`. Jellyfin stores exactly one name per item, in
+the language its metadata was refreshed in, and its API offers no way to ask for another, so
+jellyfs reads each item's IMDb id from `ProviderIds` and looks the title up in a local index
+built from IMDb's title-aliases dump. Build that index first:
+
+```sh
+jellyfs titles download               # once: ~504 MiB, then kept
+jellyfs titles build --lang fr        # repeatable: --lang fr --lang en
+```
+
+The dump and the indexes live in jellyfs's state directory, under `imdb/`:
+`~/.local/state/jellyfs/imdb/` on Linux (`$XDG_STATE_HOME`), and
+`%LOCALAPPDATA%\jellyfs\data\imdb\` on Windows. The index is loaded once at mount and a listing
+is then a binary search in memory, so the flag costs no network traffic and no time. French is
+about 161 MiB for 5.5 million titles; the 504 MiB dump stays beside it, needed only to rebuild.
+`titles list` shows what is there and how big.
+It distinguishes languages, not regions: `fr` and `fr-FR` are the same index. IMDb's datasets
+are for personal, non-commercial use. The flag is incompatible with `--original-names`.
+
+Everything else is left alone. The layout does not change, the libraries keep their Jellyfin
+names, and the **ordering is untouched**: it still follows Jellyfin's `SortName`, not the
+translated title, so switching language never reorders a folder. Items the index cannot answer —
+no `ProviderIds.Imdb`, no title in that language — keep Jellyfin's `Name`, so a half-translated
+library is still a working mount.
+
+A mount that finds no index for that language builds one itself when the dump is already
+downloaded — a one-time scan of a file on disk, about 17 seconds for French, no network — and
+otherwise warns once and keeps Jellyfin's names. Either way the mount works.
 
 Music libraries follow Jellyfin's own tree, which mirrors the disk: artist folders, then their
 albums; albums stored directly in the library stay at its root. Tracks are read from
@@ -318,7 +352,8 @@ jellyfs.exe mount --server https://jellyfin.example.org --username alice J:
 ```
 
 `Ctrl-C` unmounts. `--detach` and `--allow-other` exist on Linux only; on Windows, run it in its
-own terminal or as a scheduled task. The device id lives in `%LOCALAPPDATA%\jellyfs\data`.
+own terminal or as a scheduled task. State — the device id, and the IMDb title index that
+`--media-title-lang` reads — lives in `%LOCALAPPDATA%\jellyfs\data`.
 
 **Background mode** (Linux). With `--detach` (`-d`), `mount` asks for the password, then returns once the
 mount is live, printing the background process id. Errors (wrong password, server unreachable,
@@ -427,6 +462,7 @@ Shared by every command:
 | `--allow-other` | off | Linux only. Let other users read the mount (needs `user_allow_other`) |
 | `--library <NAME>` | all | Only expose this library, by name or id; repeatable |
 | `--original-names` | off | Name folders and files as on the server's disk (see [Naming rules](#naming-rules)) |
+| `--media-title-lang <LANG>` | off | Name movies, series and episodes in this language, from the local IMDb index (`fr`, `fr-FR`, `pt-BR`…); incompatible with `--original-names`. Build the index with `jellyfs titles` |
 | `--read-endpoint <stream\|download>` | `stream` | `/Videos/{id}/stream?static=true` or `/Items/{id}/Download` |
 | `--metadata-ttl <S>` | `300` | How long a folder listing stays cached |
 | `--block-size <SIZE>` | `4MiB` | Block cache unit, 4 KiB to 64 MiB (`8M`, `1MiB`; plain number = KiB) |
@@ -434,7 +470,18 @@ Shared by every command:
 | `--readahead <N>` | `2` | Blocks fetched ahead on sequential reads |
 | `--max-fetches <N>` | `8` | Concurrent downloads |
 
-`tree` only: `--depth <N>`, `--library <NAME>` (repeatable), `--original-names`.
+`tree` only: `--depth <N>`, `--library <NAME>` (repeatable), `--original-names`,
+`--media-title-lang`.
+
+`titles` is a separate subcommand, for the local index `--media-title-lang` reads. It talks to no
+Jellyfin server, so it takes no `--server`, no username and no password:
+
+| Subcommand | What it does |
+| --- | --- |
+| `titles download` | Fetch `title.akas.tsv.gz` (~504 MiB) into the state directory's `imdb/` folder — `~/.local/state/jellyfs/imdb/` on Linux, `%LOCALAPPDATA%\jellyfs\data\imdb\` on Windows. Skipped when it is already there |
+| `titles build --lang <LANG>` | Scan the dump and write one index per language; `--lang` is repeatable. Prints each index's path |
+| `titles list` | Show the dump and every built index — language, file, size, title count |
+| `titles clean` | Remove the built indexes, keeping the dump so a rebuild stays offline. `--dump` also removes the download |
 
 `--log-level` applies to jellyfs only, with dependencies kept at `warn`. `RUST_LOG` is used as-is
 when `--log-level` is absent. At `debug`, each HTTP request is logged (method, path, status,
@@ -463,6 +510,8 @@ jellyfs/
 │   │   ├── client.rs       # auth, retries, re-login on 401, paginated /Items, size probe
 │   │   └── model.rs        # serde structs: trimmed BaseItemDto, MediaSourceInfo, SystemInfo
 │   ├── tree.rs             # Jellyfin items → named nodes, sanitizing, collisions, inodes
+│   ├── titles.rs           # --media-title-lang: the trait every title source implements
+│   ├── imdb.rs             # local titles: IMDb dump download, index build, binary-search lookup
 │   ├── meta_cache.rs       # inode → node table, folder listings with TTL, one load per folder
 │   ├── block_cache.rs      # data blocks, LRU under a byte budget, shared downloads, read-ahead
 │   └── fs/
@@ -552,6 +601,7 @@ is safe to share.
 | M4 Block cache | aligned blocks, LRU, in-flight dedup, read-ahead, fetch semaphore | done |
 | M5 Polish | background mode (`--detach`), sizes with units, end-to-end tests, systemd example | done |
 | Music | music libraries: artists, albums, disc folders, tracks read from `/Audio/{id}/stream` | done |
+| Titles in another language | `--media-title-lang`, from a local IMDb index behind the `TitleSource` trait | done |
 | Windows | WinFsp frontend, Windows-safe names, static `.exe` built and released by GitHub Actions | in progress |
 
 Out of scope: writing, transcoding, books, audiobooks, photos, playlists, collections, external

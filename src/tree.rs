@@ -15,6 +15,7 @@ use crate::jellyfin::model::{
     MediaType,
 };
 use crate::jellyfin::{ApiError, JellyfinClient};
+use crate::titles::TitleSource;
 
 pub const ROOT_INO: u64 = 1;
 /// Maximum length of a file name, in bytes.
@@ -73,6 +74,8 @@ pub struct ListingOptions {
     pub libraries: Vec<String>,
     pub naming: Naming,
     pub names: NameRules,
+    /// Language `--media-title-lang` asks for. `None` keeps Jellyfin's names.
+    pub title_lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -908,11 +911,16 @@ pub fn album_entries(album_id: &str, tracks: &[BaseItem], naming: Naming) -> Vec
 // Loading
 
 /// Fetch and name the children of `dir`. `opts.libraries` applies to the root.
+///
+/// `source` is where `--media-title-lang` gets its titles; `None` keeps
+/// Jellyfin's names.
 pub async fn load_children(
     client: &JellyfinClient,
     dir: &DirKind,
     opts: &ListingOptions,
+    source: Option<&dyn TitleSource>,
 ) -> Result<Vec<Entry>, ApiError> {
+    let lang = opts.title_lang.as_deref();
     let (items, season_index, show, sources_loaded) = match dir {
         DirKind::Root => {
             let views = client.user_views().await?;
@@ -922,12 +930,17 @@ pub async fn load_children(
             item,
             sources_loaded,
         } => {
-            let fetched;
+            // A movie library lists its movies without media sources, so the
+            // folder fetches them here. The fetched item is new, hence its
+            // title is resolved again — a lookup in the local index, which is
+            // as cheap as the first one.
+            let owned;
             let item = if *sources_loaded {
                 item.as_ref()
             } else {
-                fetched = client.item_with_sources(&item.id).await?;
-                &fetched
+                let fetched = client.item_with_sources(&item.id).await?;
+                owned = localized(vec![fetched], source, lang).await.remove(0);
+                &owned
             };
             let mut cands = file_candidates(item, &titled_name(item), opts.naming);
             probe_missing_sizes(client, &mut cands).await;
@@ -970,7 +983,7 @@ pub async fn load_children(
         DirKind::Album { id } => {
             // No type filter: it would add `recursive=true`, with which Jellyfin
             // returns no tracks for some albums. An album's children are its tracks.
-            let items = client.items(id, None, true).await?;
+            let items = localized(client.items(id, None, true).await?, source, lang).await;
             let mut cands = album_candidates(id, &items, opts.naming);
             probe_missing_sizes(client, &mut cands).await;
             return Ok(finalize(cands, opts.names));
@@ -986,9 +999,39 @@ pub async fn load_children(
             (items, None, None, true)
         }
     };
+    let items = localized(items, source, lang).await;
     let mut cands = candidates(&items, season_index, show, sources_loaded, opts.naming);
     probe_missing_sizes(client, &mut cands).await;
     Ok(finalize(cands, opts.names))
+}
+
+/// Replace each item's `Name` with its title in `lang`, when `source` has one.
+///
+/// Everything else is left alone on purpose. `SortName` still comes from
+/// Jellyfin, so the listing order does not change with the language; `Path`,
+/// used by [`Naming::Original`], is untouched; and an item the source cannot
+/// answer keeps its Jellyfin name.
+async fn localized(
+    items: Vec<BaseItem>,
+    source: Option<&dyn TitleSource>,
+    lang: Option<&str>,
+) -> Vec<BaseItem> {
+    let (Some(source), Some(lang)) = (source, lang) else {
+        return items;
+    };
+    let titles = source.titles(&items, lang).await;
+    if titles.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .map(|mut item| {
+            if let Some(title) = titles.get(&item.id) {
+                item.name = title.clone();
+            }
+            item
+        })
+        .collect()
 }
 
 /// For files without `Size`, ask the server with `Range: bytes=0-0`; drop the
@@ -1148,6 +1191,7 @@ mod tests {
                 .then_some(MediaType::Video),
             series_name: None,
             media_sources: Vec::new(),
+            provider_ids: None,
         }
     }
 
@@ -1920,5 +1964,102 @@ mod tests {
         assert_eq!(t.key(42), None);
         t.remove(ROOT_INO);
         assert_eq!(t.key(ROOT_INO), Some(""));
+    }
+
+    // --- translated titles ---
+
+    /// A title source answering from a fixed map, for the naming tests.
+    struct FakeTitles(HashMap<String, String>);
+
+    impl TitleSource for FakeTitles {
+        fn titles<'a>(
+            &'a self,
+            items: &'a [BaseItem],
+            _lang: &'a str,
+        ) -> futures::future::BoxFuture<'a, HashMap<String, String>> {
+            Box::pin(async move {
+                items
+                    .iter()
+                    .filter_map(|i| self.0.get(&i.id).map(|t| (i.id.clone(), t.clone())))
+                    .collect()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn titles_replace_names_and_leave_order_alone() {
+        // SortName stays Jellyfin's, so the order below is the order the
+        // server gave — not the alphabetical order of the translated names.
+        let mut a = item("a", ItemKind::Movie, "Inception");
+        a.sort_name = Some("Inception".into());
+        let mut b = item("b", ItemKind::Movie, "Interstellar");
+        b.sort_name = Some("Zzz".into());
+
+        let source = FakeTitles(HashMap::from([
+            ("a".to_string(), "Origins".to_string()),
+            ("b".to_string(), "Interstellaire".to_string()),
+        ]));
+        let items = localized(vec![a, b], Some(&source), Some("fr")).await;
+        let got: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(got, ["Origins", "Interstellaire"]);
+        assert_eq!(items[0].sort_name.as_deref(), Some("Inception"));
+        assert_eq!(items[1].sort_name.as_deref(), Some("Zzz"));
+    }
+
+    #[tokio::test]
+    async fn untranslated_items_keep_their_jellyfin_name() {
+        // The source knows nothing about this item.
+        let source = FakeTitles(HashMap::new());
+        let items = localized(
+            vec![item("a", ItemKind::Movie, "Inception")],
+            Some(&source),
+            Some("fr"),
+        )
+        .await;
+        assert_eq!(items[0].name, "Inception");
+        // No source at all: nothing is asked, nothing changes.
+        let items = localized(
+            vec![item("a", ItemKind::Movie, "Inception")],
+            None,
+            Some("fr"),
+        )
+        .await;
+        assert_eq!(items[0].name, "Inception");
+        // No language either: the flag is off.
+        let items = localized(vec![item("a", ItemKind::Movie, "Inception")], None, None).await;
+        assert_eq!(items[0].name, "Inception");
+    }
+
+    #[tokio::test]
+    async fn translated_titles_reach_the_names_built_from_them() {
+        let mut ep = item("e", ItemKind::Episode, "Winter Is Coming");
+        ep.index_number = Some(1);
+        ep.media_sources = vec![src("es", None, "/x/e.mkv", Some(1))];
+        let source = FakeTitles(HashMap::from([(
+            "e".to_string(),
+            "L'hiver vient".to_string(),
+        )]));
+        let items = localized(vec![ep], Some(&source), Some("fr")).await;
+        // The show name a season folder is stored under comes from the TV
+        // library listing, which went through the same step.
+        let cands = candidates(
+            &items,
+            Some(1),
+            Some("Le Trône de fer"),
+            true,
+            Naming::Jellyfin,
+        );
+        let entries = finalize(cands, NameRules::Unix);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].name.starts_with("Le Trône de fer"),
+            "{}",
+            entries[0].name
+        );
+        assert!(
+            entries[0].name.contains("L'hiver vient"),
+            "{}",
+            entries[0].name
+        );
     }
 }

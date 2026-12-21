@@ -13,12 +13,15 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
 use tokio::sync::Semaphore;
 
-use jellyfs::cli::{CheckArgs, Cli, Command, CommonArgs, MountArgs, TreeArgs};
+use jellyfs::cli::{
+    CheckArgs, Cli, Command, CommonArgs, MountArgs, TitlesAction, TitlesArgs, TreeArgs,
+};
 use jellyfs::jellyfin::{ApiError, ClientConfig, JellyfinClient};
+use jellyfs::titles::TitleSource;
 use jellyfs::tree::{
     DirKind, Entry, EntryKind, LibraryKind, ListingOptions, NameRules, load_children,
 };
-use jellyfs::{password, state};
+use jellyfs::{imdb, password, state};
 
 #[cfg(unix)]
 use jellyfs::daemon::{self, Reporter};
@@ -69,8 +72,11 @@ fn main() -> ExitCode {
 
 /// `--log-level`/`JELLYFS_LOG` applies to jellyfs only (dependencies stay at
 /// `warn`); otherwise `RUST_LOG` is used as-is; otherwise `info`.
-fn init_logging(common: &CommonArgs, detach: bool) -> Result<()> {
-    let filter = match (&common.log_level, std::env::var("RUST_LOG")) {
+fn init_logging(common: Option<&CommonArgs>, detach: bool) -> Result<()> {
+    let filter = match (
+        common.and_then(|c| c.log_level.as_ref()),
+        std::env::var("RUST_LOG"),
+    ) {
         (Some(level), _) => {
             let level = level.trim().to_ascii_lowercase();
             if !["error", "warn", "info", "debug", "trace"].contains(&level.as_str()) {
@@ -94,7 +100,17 @@ fn init_logging(common: &CommonArgs, detach: bool) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let common = cli.command.common().clone();
+    let state_dir = state::state_dir()?;
+    // `jellyfs titles` prepares the local index: no server, no password, no
+    // runtime, and nothing to fork.
+    if let Command::Titles(args) = cli.command {
+        return titles_command(&state_dir, args);
+    }
+
+    let Some(common) = cli.command.common() else {
+        bail!("internal error: a command without common arguments reached the server path");
+    };
+    let common = common.clone();
     let host = common.server.host_str().unwrap_or_default().to_string();
     if common.server.scheme() == "http" && !is_local(&host) {
         warn!(server = %common.server, "plain http: the password and token travel unencrypted");
@@ -103,7 +119,6 @@ fn run(cli: Cli) -> Result<()> {
     let password =
         password::read_password(common.password_file.as_deref(), &common.username, &host)?;
 
-    let state_dir = state::state_dir()?;
     let device_id = state::load_or_create_device_id(&state_dir)?;
 
     // Background mode: check what can be checked here, then fork before any
@@ -126,6 +141,14 @@ fn run(cli: Cli) -> Result<()> {
         tracing::info!(pid = std::process::id(), "running in the background");
     }
 
+    // `--media-title-lang`: the language asked for, answered by the local
+    // IMDb index that `jellyfs titles` builds.
+    let title_lang = cli
+        .command
+        .naming()
+        .and_then(|n| n.title_lang())
+        .map(str::to_string);
+
     let client = JellyfinClient::new(ClientConfig {
         server: common.server.clone(),
         username: common.username.clone(),
@@ -135,23 +158,121 @@ fn run(cli: Cli) -> Result<()> {
         connect_timeout: Duration::from_secs(common.connect_timeout),
         read_timeout: Duration::from_secs(common.read_timeout),
         retries: common.retries,
-    })?;
+    })?
+    // Without `--media-title-lang` the `fields=` list stays byte-identical to
+    // what jellyfs asked before the flag existed.
+    .with_provider_ids(title_lang.is_some());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("cannot start the tokio runtime")?;
 
+    // One index for the whole run, behind the trait the tree walks against.
+    let title_source: Option<Arc<dyn TitleSource>> = match &title_lang {
+        Some(lang) => imdb::load(&imdb::imdb_dir(&state_dir), lang)?
+            .map(|index| -> Arc<dyn TitleSource> { Arc::new(index) }),
+        None => None,
+    };
+
     match cli.command {
         Command::Check(args) => rt.block_on(check(&client, &args)),
-        Command::Tree(args) => rt.block_on(tree(client, &args)),
+        Command::Tree(args) => rt.block_on(tree(client, &args, title_source)),
         Command::Mount(args) => {
-            let res = mount(client, &args, rt, &mut reporter);
+            let res = mount(client, &args, rt, &mut reporter, title_source);
             if let (Err(e), Some(r)) = (&res, reporter.take()) {
                 r.err(&format!("{e:#}"));
             }
             res
         }
+        // Returned to before the runtime is built.
+        Command::Titles(_) => unreachable!("handled before the runtime is built"),
+    }
+}
+
+/// `jellyfs titles`: fetch the dump and build the index `--media-title-lang`
+/// reads, and report or remove what is on disk. Runs outside the tokio
+/// runtime; the download is the only part that is async.
+fn titles_command(state_dir: &std::path::Path, args: TitlesArgs) -> Result<()> {
+    let dir = imdb::imdb_dir(state_dir);
+    match args.action {
+        TitlesAction::Download => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("cannot start the tokio runtime")?;
+            let path = rt.block_on(imdb::download(&dir))?;
+            println!("{}", path.display());
+        }
+        TitlesAction::Build { lang } => {
+            for path in imdb::build(&dir, &lang)? {
+                println!("{}", path.display());
+            }
+        }
+        TitlesAction::List => titles_list(&dir)?,
+        TitlesAction::Clean { dump } => titles_clean(&dir, dump)?,
+    }
+    Ok(())
+}
+
+/// `jellyfs titles list`: what is on disk, and how much of it.
+fn titles_list(dir: &std::path::Path) -> Result<()> {
+    println!("imdb dir: {}", dir.display());
+    match imdb::dump_info(dir) {
+        Some((_, bytes)) => println!(
+            "  {:<5} {:<22} {:>10}",
+            "dump",
+            imdb::DUMP_FILE,
+            size(bytes)
+        ),
+        None => println!("  {:<5} {:<22} (not downloaded)", "dump", imdb::DUMP_FILE),
+    }
+    let indexes = imdb::list(dir)?;
+    if indexes.is_empty() {
+        println!(
+            "  no index built; run `jellyfs titles download` then \
+             `jellyfs titles build --lang fr`"
+        );
+        return Ok(());
+    }
+    for info in indexes {
+        let name = info
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("?");
+        println!(
+            "  {:<5} {:<22} {:>10}  {:>12} titles",
+            info.lang,
+            name,
+            size(info.bytes),
+            info.titles
+        );
+    }
+    Ok(())
+}
+
+/// `jellyfs titles clean`: remove the built indexes, and the dump with
+/// `--dump`.
+fn titles_clean(dir: &std::path::Path, dump: bool) -> Result<()> {
+    let removed = imdb::clean(dir, dump)?;
+    if removed.is_empty() {
+        println!("nothing to remove in {}", dir.display());
+        return Ok(());
+    }
+    for path in removed {
+        println!("removed {}", path.display());
+    }
+    Ok(())
+}
+
+/// A byte count in MiB when it is big enough for that to mean anything.
+fn size(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -217,22 +338,25 @@ fn walk(
     filter: Arc<ListingOptions>,
     levels: Option<usize>,
     sem: Arc<Semaphore>,
+    titles: Option<Arc<dyn TitleSource>>,
 ) -> BoxFuture<'static, Result<Vec<Walked>, ApiError>> {
     async move {
         let entries = {
+            let source = titles.as_deref();
             let _permit = sem.acquire().await.ok();
-            load_children(&client, &dir, &filter).await?
+            load_children(&client, &dir, &filter, source).await?
         };
         let below = levels.map(|l| l.saturating_sub(1));
         let futs = entries.into_iter().map(|entry| {
-            let (client, filter, sem) = (client.clone(), filter.clone(), sem.clone());
+            let (client, filter, sem, titles) =
+                (client.clone(), filter.clone(), sem.clone(), titles.clone());
             async move {
                 let children = match (&entry.kind, below) {
                     (EntryKind::Dir(d), None) => {
-                        Some(walk(client, d.clone(), filter, None, sem).await)
+                        Some(walk(client, d.clone(), filter, None, sem, titles).await)
                     }
                     (EntryKind::Dir(d), Some(l)) if l > 0 => {
-                        Some(walk(client, d.clone(), filter, Some(l), sem).await)
+                        Some(walk(client, d.clone(), filter, Some(l), sem, titles).await)
                     }
                     _ => None,
                 };
@@ -308,7 +432,11 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
+async fn tree(
+    client: JellyfinClient,
+    args: &TreeArgs,
+    titles: Option<Arc<dyn TitleSource>>,
+) -> Result<()> {
     client.public_info().await?;
     client.login().await?;
     let client = Arc::new(client);
@@ -316,6 +444,7 @@ async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
         libraries: args.libraries.clone(),
         naming: args.naming.naming(),
         names: NameRules::native(),
+        title_lang: args.naming.title_lang().map(str::to_string),
     });
     let result = walk(
         client.clone(),
@@ -323,6 +452,7 @@ async fn tree(client: JellyfinClient, args: &TreeArgs) -> Result<()> {
         filter,
         args.depth,
         Arc::new(Semaphore::new(TREE_CONCURRENCY)),
+        titles,
     )
     .await;
     if let Err(e) = client.logout().await {
@@ -365,6 +495,7 @@ fn mount(
     args: &MountArgs,
     rt: tokio::runtime::Runtime,
     reporter: &mut Option<Reporter>,
+    titles: Option<Arc<dyn TitleSource>>,
 ) -> Result<()> {
     use jellyfs::fs::{Core, FsConfig};
     use jellyfs::meta_cache::MetaCache;
@@ -381,6 +512,7 @@ fn mount(
         libraries: args.libraries.clone(),
         naming: args.naming.naming(),
         names: NameRules::native(),
+        title_lang: args.naming.title_lang().map(str::to_string),
     };
     let libraries = jellyfs::tree::library_entries(&views, &listing);
     if libraries.is_empty() {
@@ -394,6 +526,7 @@ fn mount(
     let meta = MetaCache::new(
         client.clone(),
         listing,
+        titles,
         Duration::from_secs(args.metadata_ttl),
     );
     #[cfg(unix)]
